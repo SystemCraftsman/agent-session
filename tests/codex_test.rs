@@ -180,7 +180,7 @@ fn resume_command_uses_codex_shell_wrapper() {
     // Agent Session only prevents Codex from replacing its terminal title.
     assert_eq!(
         s.resume_command(),
-        "cd '/tmp/codex-fixture-project' && codex -c 'tui.terminal_title=[]' resume aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+        "cd '/tmp/codex-fixture-project' && codex -a on-request -c 'tui.terminal_title=[]' resume aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
     );
 }
 
@@ -304,4 +304,81 @@ fn move_rewrites_cwd_in_place() {
     assert_eq!(s.cwd, "/tmp/new-cwd");
     assert_eq!(s.project_path, "/tmp/new-cwd");
     assert_eq!(s.project_name, "new-cwd");
+}
+
+/// Switching a Codex session's profile must keep the same thread: the provider
+/// is rebound in place, account-bound encrypted reasoning is neutralized
+/// without disturbing paginated ordinals, and the state DB row follows.
+#[test]
+fn rebind_switches_provider_in_place() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().join("sessions/2026/11/13");
+    std::fs::create_dir_all(&dir).unwrap();
+    let id = "01a1d000-0000-7000-8000-000000000001";
+    let rollout = dir.join(format!("rollout-2026-11-13T10-00-00-{id}.jsonl"));
+    let lines = [
+        format!(r#"{{"timestamp":"t","ordinal":0,"type":"session_meta","payload":{{"id":"{id}","cwd":"/tmp/p","model_provider":"headroom_work","history_mode":"paginated"}}}}"#),
+        r#"{"timestamp":"t","ordinal":1,"type":"turn_context","payload":{"cwd":"/tmp/p","model":"gpt-6.1-sol"}}"#.to_string(),
+        r#"{"timestamp":"t","ordinal":2,"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}}"#.to_string(),
+        r#"{"timestamp":"t","ordinal":3,"type":"response_item","payload":{"type":"reasoning","id":"rs_1","summary":[],"encrypted_content":"gAAA"}}"#.to_string(),
+        r#"{"timestamp":"t","ordinal":4,"type":"compacted","payload":{"message":"","replacement_history":[{"type":"message","role":"user","content":[]},{"type":"reasoning","id":"rs_2","encrypted_content":"gAAA"}]}}"#.to_string(),
+    ];
+    std::fs::write(&rollout, lines.join("\n") + "\n").unwrap();
+
+    let db = home.path().join("state_5.sqlite");
+    let created = std::process::Command::new("sqlite3")
+        .arg(&db)
+        .arg(format!(
+            "CREATE TABLE threads (id TEXT PRIMARY KEY, model_provider TEXT, model TEXT); \
+             INSERT INTO threads VALUES ('{id}', 'headroom_work', 'gpt-6.1-sol');"
+        ))
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+
+    let report = agent_session::codex::rebind_codex_provider(
+        home.path(),
+        &rollout,
+        id,
+        "work_enmaas",
+        Some("rits/zai-org/glm-5-3"),
+    )
+    .unwrap();
+
+    assert_eq!(report.reasoning_dropped, 2);
+    assert!(report.backup.exists());
+    assert_eq!(
+        agent_session::codex::recorded_provider(&rollout).as_deref(),
+        Some("work_enmaas")
+    );
+    let out: Vec<serde_json::Value> = std::fs::read_to_string(&rollout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let ordinals: Vec<u64> = out.iter().map(|v| v["ordinal"].as_u64().unwrap()).collect();
+    assert_eq!(ordinals, vec![0, 1, 2, 3, 4]);
+    assert_eq!(out[0]["payload"]["id"], id, "same thread id, no copy");
+    assert_eq!(out[1]["payload"]["model"], "rits/zai-org/glm-5-3");
+    assert_eq!(out[3]["type"], "event_msg");
+    assert_eq!(out[3]["payload"]["type"], "token_count");
+    assert_eq!(
+        out[4]["payload"]["replacement_history"].as_array().unwrap().len(),
+        1
+    );
+    // Only one rollout file: the session was not duplicated.
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+
+    if created {
+        assert!(report.state_db_updated);
+        let row = std::process::Command::new("sqlite3")
+            .arg(&db)
+            .arg("SELECT model_provider || '|' || model FROM threads;")
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&row.stdout).trim(),
+            "work_enmaas|rits/zai-org/glm-5-3"
+        );
+    }
 }

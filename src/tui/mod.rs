@@ -439,6 +439,11 @@ pub struct App {
     /// Per-session profile tags (session id -> profile), loaded from the sidecar.
     pub session_profiles: HashMap<String, String>,
     last_profile_refresh: Instant,
+    /// Declared Codex profiles with the provider and model each resolves to.
+    pub codex_profile_targets: Vec<crate::router::CodexProfileTarget>,
+    /// Provider each Codex session was recorded with (session id -> provider).
+    /// Codex refuses to resume a thread under a different provider.
+    pub codex_recorded_providers: HashMap<String, String>,
     /// When true, the list shows archived sessions (from the `*-archive`
     /// directories) instead of the live ones, and the only session action is
     /// restore.
@@ -463,6 +468,7 @@ impl App {
             .collect();
         let project_groups = group_by_project(&sessions, &display_entries);
         let tree_rows = build_tree_rows(&project_groups);
+        let codex_recorded_providers = recorded_codex_providers(&sessions);
         Self {
             sessions,
             filtered_indices,
@@ -506,6 +512,10 @@ impl App {
             },
             viewing_archived: false,
             last_profile_refresh: Instant::now(),
+            codex_profile_targets: crate::router::codex_profile_targets(
+                &crate::codex::get_codex_home(),
+            ),
+            codex_recorded_providers,
         }
     }
 
@@ -797,6 +807,7 @@ impl App {
             s
         };
         sessions.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
+        self.codex_recorded_providers = recorded_codex_providers(&sessions);
         self.sessions = sessions;
         self.apply_filter();
     }
@@ -951,10 +962,19 @@ impl App {
         let session = self.display_session(entry);
         let agent = session.agent;
         let profile_names: Vec<String> = match agent {
-            crate::session::Agent::Claude => crate::router::PROFILES
-                .iter()
-                .map(|p| p.to_string())
-                .collect(),
+            crate::session::Agent::Claude => {
+                match crate::router::claude_profiles() {
+                    Ok(names) if !names.is_empty() => names,
+                    Ok(_) => {
+                        self.set_status("No Claude profiles configured (configure claude.profiles in config.json)".into());
+                        return;
+                    }
+                    Err(error) => {
+                        self.set_status(error);
+                        return;
+                    }
+                }
+            }
             crate::session::Agent::Codex => {
                 let names = crate::router::codex_config_profiles(&crate::codex::get_codex_home());
                 if names.is_empty() {
@@ -997,6 +1017,21 @@ impl App {
         let value = choice.as_deref().unwrap_or("");
         // Persist to the home matching the session's agent: Claude tags live
         // under the Claude home, Codex tags under the Codex home.
+        if state.agent == crate::session::Agent::Codex {
+            if let Some(profile) = choice.as_deref() {
+                let session = self
+                    .sessions
+                    .iter()
+                    .find(|s| s.id == state.session_id)
+                    .cloned();
+                if let Some(session) = session {
+                    if self.codex_provider_conflicts(&session, profile) {
+                        self.rebind_codex_into_profile(&session, profile);
+                        return;
+                    }
+                }
+            }
+        }
         let saved = match state.agent {
             crate::session::Agent::Codex => {
                 let codex_home = crate::codex::get_codex_home();
@@ -1022,6 +1057,61 @@ impl App {
                 }
             },
             Err(e) => self.set_status(format!("Failed to set profile: {e}")),
+        }
+    }
+
+    /// Codex refuses to resume a thread under another provider, so switching a
+    /// Codex session to a profile with a different provider rebinds the same
+    /// thread in place (same id, no copy), then tags it with `profile`.
+    fn rebind_codex_into_profile(&mut self, session: &Session, profile: &str) {
+        let Some(target) = self.codex_profile_target(profile).cloned() else {
+            self.set_status(format!("Codex profile {profile} is not configured"));
+            return;
+        };
+        let (Some(provider), Some(path)) = (target.provider.as_deref(), session.source_path.as_deref())
+        else {
+            self.set_status(format!("Codex profile {profile} has no provider to switch to"));
+            return;
+        };
+        let codex_home = crate::codex::get_codex_home();
+        let report = match crate::codex::rebind_codex_provider(
+            &codex_home,
+            Path::new(path),
+            &session.id,
+            provider,
+            target.model.as_deref(),
+        ) {
+            Ok(report) => report,
+            Err(error) => {
+                self.set_status(format!("Could not switch to {profile}: {error}"));
+                return;
+            }
+        };
+        let known = crate::router::codex_config_profiles(&codex_home);
+        let tag_error =
+            crate::router::save_codex_session_profile(&codex_home, &session.id, profile, &known)
+                .err();
+        self.codex_recorded_providers
+            .insert(session.id.clone(), provider.to_string());
+        self.session_profiles
+            .insert(session.id.clone(), profile.to_string());
+        let mut notes = Vec::new();
+        if report.reasoning_dropped > 0 {
+            notes.push(format!("{} encrypted reasoning records dropped", report.reasoning_dropped));
+        }
+        if !report.state_db_updated {
+            notes.push("state DB not updated".to_string());
+        }
+        let notes = if notes.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", notes.join(", "))
+        };
+        match tag_error {
+            None => self.set_status(format!("Profile set to {profile}{notes}")),
+            Some(error) => self.set_status(format!(
+                "Provider switched{notes}, but the profile tag was not saved: {error}"
+            )),
         }
     }
 
@@ -1165,10 +1255,13 @@ impl App {
     /// Ask which profile a new Claude or Codex session should use.
     pub fn start_new_session_profile(&mut self, agent: crate::session::Agent, cwd: String) {
         let options: Vec<String> = match agent {
-            crate::session::Agent::Claude => crate::router::PROFILES
-                .iter()
-                .map(|profile| profile.to_string())
-                .collect(),
+            crate::session::Agent::Claude => match crate::router::claude_profiles() {
+                Ok(names) => names,
+                Err(error) => {
+                    self.set_status(error);
+                    return;
+                }
+            },
             crate::session::Agent::Codex => {
                 crate::router::codex_config_profiles(&crate::codex::get_codex_home())
             }
@@ -1213,6 +1306,17 @@ impl App {
 
     /// Finish title editing. Returns an Action if the caller should execute it.
     pub fn finish_title_edit(&mut self) -> Result<Option<Action>, String> {
+        let claude_launcher = match self.title_edit.as_ref().map(|state| &state.context) {
+            Some(TitleEditContext::NewSession { profile, .. }) => {
+                Some(crate::router::claude_launcher(Some(profile))?)
+            }
+            Some(TitleEditContext::Fork { session_id, .. }) => {
+                Some(crate::router::claude_launcher(
+                    self.session_profiles.get(session_id).map(String::as_str),
+                )?)
+            }
+            _ => None,
+        };
         let state = self.title_edit.take().ok_or("no title edit in progress")?;
         let title = state.query.trim().to_string();
 
@@ -1279,7 +1383,7 @@ impl App {
             }
             TitleEditContext::NewSession { cwd, profile } => {
                 let escaped_cwd = cwd.replace('\'', "'\\''");
-                let launcher = crate::router::claude_launcher(Some(&profile));
+                let launcher = claude_launcher.ok_or("no Claude launcher resolved")?;
 
                 if title.is_empty() {
                     self.mode = Mode::Browsing;
@@ -1331,9 +1435,7 @@ impl App {
             }
             TitleEditContext::Fork { session_id, cwd } => {
                 let escaped_cwd = cwd.replace('\'', "'\\''");
-                let launcher = crate::router::claude_launcher(
-                    self.session_profiles.get(&session_id).map(String::as_str),
-                );
+                let launcher = claude_launcher.ok_or("no Claude launcher resolved")?;
                 if title.is_empty() {
                     let tab_title = self
                         .find_session(&session_id)
@@ -1386,10 +1488,51 @@ impl App {
     /// explicit per-session tag wins; otherwise the matching shell default is
     /// used for Claude and Codex.
     pub fn effective_session_profile<'a>(&'a self, session: &Session) -> Option<&'a str> {
-        self.session_profiles
+        let tagged = self
+            .session_profiles
             .get(&session.id)
             .map(String::as_str)
-            .or_else(|| self.default_profile_for_agent(session.agent))
+            .or_else(|| self.default_profile_for_agent(session.agent));
+        if session.agent != crate::session::Agent::Codex {
+            return tagged;
+        }
+        // Codex binds a thread to the provider it was recorded with, so a
+        // profile using another provider cannot resume it. Prefer the tag,
+        // then the default, then any profile that matches the recorded one.
+        let Some(recorded) = self.codex_recorded_providers.get(&session.id) else {
+            return tagged;
+        };
+        let matches =
+            |name: &str| self.codex_profile_provider(name) == Some(recorded.as_str());
+        if let Some(profile) = tagged.filter(|p| matches(p)) {
+            return Some(profile);
+        }
+        self.codex_profile_targets
+            .iter()
+            .find(|t| t.provider.as_deref() == Some(recorded.as_str()))
+            .map(|t| t.name.as_str())
+            .or(tagged)
+    }
+
+    /// Provider a declared Codex profile resolves to.
+    pub fn codex_profile_target(&self, name: &str) -> Option<&crate::router::CodexProfileTarget> {
+        self.codex_profile_targets.iter().find(|t| t.name == name)
+    }
+
+    fn codex_profile_provider(&self, name: &str) -> Option<&str> {
+        self.codex_profile_target(name)?.provider.as_deref()
+    }
+
+    /// Whether resuming `session` under Codex `profile` would hit Codex's
+    /// provider binding. Unknown providers are treated as compatible.
+    pub fn codex_provider_conflicts(&self, session: &Session, profile: &str) -> bool {
+        match (
+            self.codex_recorded_providers.get(&session.id),
+            self.codex_profile_provider(profile),
+        ) {
+            (Some(recorded), Some(provider)) => recorded != provider,
+            _ => false,
+        }
     }
 
     /// Default profile for a newly created or transferred session.
@@ -1565,6 +1708,8 @@ impl App {
         self.refresh_session_profiles_from(&get_claude_home(), &crate::codex::get_codex_home());
         self.profile_label = crate::router::profile_name();
         self.codex_profile_label = crate::router::codex_profile_name();
+        self.codex_profile_targets =
+            crate::router::codex_profile_targets(&crate::codex::get_codex_home());
     }
 
     fn refresh_session_profiles_from(&mut self, claude_home: &Path, codex_home: &Path) {
@@ -1585,6 +1730,19 @@ impl App {
             }
         }
     }
+}
+
+/// Provider each Codex session was recorded with, read from rollout headers.
+fn recorded_codex_providers(sessions: &[Session]) -> HashMap<String, String> {
+    sessions
+        .iter()
+        .filter(|s| s.agent == crate::session::Agent::Codex)
+        .filter_map(|s| {
+            let path = s.source_path.as_deref()?;
+            let provider = crate::codex::recorded_provider(Path::new(path))?;
+            Some((s.id.clone(), provider))
+        })
+        .collect()
 }
 
 /// Run the interactive TUI session picker.
@@ -1785,6 +1943,47 @@ mod title_conflict_tests {
     }
 
     #[test]
+    fn codex_profile_follows_the_recorded_provider() {
+        use crate::router::CodexProfileTarget;
+        let target = |name: &str, provider: &str| CodexProfileTarget {
+            name: name.into(),
+            provider: Some(provider.into()),
+            model: None,
+        };
+        let codex = session("codex-session", Agent::Codex, Some("Codex title"));
+        let mut app = app_with(vec![codex.clone()]);
+        app.codex_profile_label = Some("work".into());
+        app.codex_profile_targets = vec![
+            target("personal", "headroom"),
+            target("work", "headroom_work"),
+            target("work-enmaas", "work_enmaas"),
+        ];
+        app.codex_recorded_providers
+            .insert(codex.id.clone(), "headroom_work".into());
+
+        // A tag whose provider matches the recording is honoured.
+        app.session_profiles.insert(codex.id.clone(), "work".into());
+        assert_eq!(app.effective_session_profile(&codex), Some("work"));
+        // A tag pointing at another provider would make Codex refuse the
+        // resume, so the compatible profile is used instead.
+        app.session_profiles
+            .insert(codex.id.clone(), "work-enmaas".into());
+        assert_eq!(app.effective_session_profile(&codex), Some("work"));
+        assert!(app.codex_provider_conflicts(&codex, "work-enmaas"));
+        assert!(!app.codex_provider_conflicts(&codex, "work"));
+        // Untagged sessions recorded under the personal provider resume there,
+        // not under the shell default.
+        app.session_profiles.clear();
+        app.codex_recorded_providers
+            .insert(codex.id.clone(), "headroom".into());
+        assert_eq!(app.effective_session_profile(&codex), Some("personal"));
+        // Unknown recordings (e.g. legacy `openai`) keep the old behaviour.
+        app.codex_recorded_providers
+            .insert(codex.id.clone(), "openai".into());
+        assert_eq!(app.effective_session_profile(&codex), Some("work"));
+    }
+
+    #[test]
     fn profile_refresh_updates_labels_and_resume_commands_from_both_homes() {
         let claude_home = tempfile::tempdir().unwrap();
         let codex_home = tempfile::tempdir().unwrap();
@@ -1807,8 +2006,14 @@ mod title_conflict_tests {
             assert_eq!(app.effective_session_profile(session), Some("personal"));
             assert!(app.session_terminal_title(session).contains("personal"));
             let profile = app.session_profiles.get(&session.id).map(String::as_str);
-            let command = session
-                .resume_command_with_profiles(&crate::router::claude_launcher(profile), profile);
+            let command = session.resume_command_with_profiles(
+                if session.agent == Agent::Claude {
+                    "_claude_run_personal"
+                } else {
+                    "claude"
+                },
+                profile,
+            );
             assert!(command.contains(if session.agent == Agent::Codex {
                 "codex --profile personal"
             } else {

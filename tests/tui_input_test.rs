@@ -43,8 +43,40 @@ fn key_ctrl(c: char) -> KeyEvent {
     KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL)
 }
 
+struct ProfileConfigGuard {
+    previous: Option<std::ffi::OsString>,
+    _directory: tempfile::TempDir,
+}
+
+impl ProfileConfigGuard {
+    fn new(contents: &str) -> Self {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.json");
+        fs::write(&path, contents).unwrap();
+        let previous = std::env::var_os("AGENT_SESSION_CONFIG");
+        std::env::set_var("AGENT_SESSION_CONFIG", path);
+        Self {
+            previous,
+            _directory: directory,
+        }
+    }
+}
+
+impl Drop for ProfileConfigGuard {
+    fn drop(&mut self) {
+        match &self.previous {
+            Some(value) => std::env::set_var("AGENT_SESSION_CONFIG", value),
+            None => std::env::remove_var("AGENT_SESSION_CONFIG"),
+        }
+    }
+}
+
 #[test]
+#[serial]
 fn new_claude_session_selects_profile_before_title() {
+    let _config = ProfileConfigGuard::new(
+        r#"{"claude":{"profiles":{"work":"_claude_run_work","personal":"_claude_run_personal"}}}"#,
+    );
     let mut app = make_app(false);
     app.profile_label = Some("work".to_string());
     app.start_new_session("/tmp/new-project".to_string());
@@ -53,10 +85,10 @@ fn new_claude_session_selects_profile_before_title() {
     assert_eq!(app.mode, Mode::NewSelectProfile);
     let state = app.new_profile_state.as_ref().expect("profile picker");
     assert_eq!(state.agent, Agent::Claude);
-    assert_eq!(state.options, vec!["work", "personal"]);
-    assert_eq!(state.selected, 0);
+    assert_eq!(state.options, vec!["personal", "work"]);
+    assert_eq!(state.selected, 1);
 
-    handle_input(&mut app, key(KeyCode::Down));
+    handle_input(&mut app, key(KeyCode::Up));
     handle_input(&mut app, key(KeyCode::Enter));
     assert_eq!(app.mode, Mode::TitleEdit);
     assert!(matches!(
@@ -87,6 +119,62 @@ fn new_claude_session_selects_profile_before_title() {
         }
         _ => panic!("expected new session action"),
     }
+}
+
+#[test]
+#[serial]
+fn configured_claude_profile_is_used_for_new_sessions_and_existing_session_picker() {
+    let _config =
+        ProfileConfigGuard::new(r#"{"claude":{"profiles":{"team-extra":"launch_team_extra"}}}"#);
+    let mut app = make_app(false);
+    app.start_new_session_profile(Agent::Claude, "/tmp/new-project".into());
+    assert_eq!(
+        app.new_profile_state.as_ref().unwrap().options,
+        vec!["team-extra"]
+    );
+    handle_input(&mut app, key(KeyCode::Enter));
+    let action = handle_input(&mut app, key(KeyCode::Enter));
+    match action {
+        Action::NewSession { cmd, profile, .. } => {
+            assert!(cmd.ends_with("&& launch_team_extra"));
+            assert_eq!(profile.as_deref(), Some("team-extra"));
+        }
+        _ => panic!("expected a new Claude session"),
+    }
+    let idx = app
+        .display_entries
+        .iter()
+        .position(|entry| app.display_session(entry).agent == Agent::Claude)
+        .unwrap();
+    app.start_profile(idx);
+    assert_eq!(app.mode, Mode::ProfileSelect);
+    assert_eq!(
+        app.profile_state.as_ref().unwrap().options,
+        vec![Some("team-extra".into()), None],
+    );
+}
+
+#[test]
+#[serial]
+fn unknown_claude_profile_does_not_resume_using_the_default_account() {
+    let _config =
+        ProfileConfigGuard::new(r#"{"claude":{"profiles":{"primary":"launch_primary"}}}"#);
+    let mut app = make_app(false);
+    app.start_new_session_title("/tmp/new-project".into(), "unconfigured".into());
+    assert!(matches!(
+        handle_input(&mut app, key(KeyCode::Enter)),
+        Action::Continue
+    ));
+    assert!(app
+        .status_message
+        .as_ref()
+        .unwrap()
+        .0
+        .contains("not configured"));
+    assert!(
+        app.title_edit.is_some(),
+        "an invalid profile must not discard title editing"
+    );
 }
 
 #[test]

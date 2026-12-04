@@ -3,6 +3,7 @@ pub mod convert;
 pub mod cursor;
 pub mod discovery;
 pub mod filter;
+mod profiles;
 pub mod router;
 pub mod search;
 pub mod session;

@@ -3,6 +3,7 @@ mod convert;
 mod cursor;
 mod discovery;
 mod filter;
+mod profiles;
 mod router;
 mod search;
 mod session;

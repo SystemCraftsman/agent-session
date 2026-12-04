@@ -35,10 +35,10 @@ pub fn codex_profile_name() -> Option<String> {
     profile_name_from(&dirs::home_dir()?, ".codex-default-profile")
 }
 
-/// Known per-session profiles, matching the user's `_claude_run_<name>` shell
-/// launchers. Restricting to this set keeps a tagged value safe to interpolate
-/// into the resume command as a shell function name.
-pub const PROFILES: [&str; 2] = ["work", "personal"];
+/// Claude profiles from local configuration, or the user's shell launchers.
+pub fn claude_profiles() -> Result<Vec<String>, String> {
+    crate::profiles::claude_profiles()
+}
 
 /// Sidecar mapping session id -> profile, stored alongside the Claude sessions.
 fn session_profiles_path(claude_home: &Path) -> PathBuf {
@@ -54,18 +54,17 @@ pub fn load_session_profiles(claude_home: &Path) -> HashMap<String, String> {
         .unwrap_or_default()
 }
 
-/// Tag `id` with `profile`, or clear the tag when `profile` is empty. Only the
-/// known [`PROFILES`] values are accepted; anything else is rejected.
+/// Tag `id` with a shell-safe profile name, or clear the tag when empty.
 pub fn save_session_profile(claude_home: &Path, id: &str, profile: &str) -> std::io::Result<()> {
     let mut map = load_session_profiles(claude_home);
     if profile.is_empty() {
         map.remove(id);
-    } else if PROFILES.contains(&profile) {
+    } else if crate::profiles::valid_name(profile) {
         map.insert(id.to_string(), profile.to_string());
     } else {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
-            "unknown profile",
+            "invalid profile name",
         ));
     }
     let json = serde_json::to_string_pretty(&map).unwrap_or_else(|_| "{}".to_string());
@@ -98,6 +97,73 @@ pub fn codex_config_profiles(codex_home: &Path) -> Vec<String> {
     names
 }
 
+/// Read a top-level string `key` from a TOML file (keys before the first table).
+fn toml_top_level(path: &Path, key: &str) -> Option<String> {
+    let content = fs::read_to_string(path).ok()?;
+    for line in content.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            break;
+        }
+        let Some((name, value)) = line.split_once('=') else {
+            continue;
+        };
+        if name.trim() == key {
+            let value = value.split('#').next().unwrap_or("").trim();
+            let value = value.trim_matches('"').trim_matches('\'');
+            return (!value.is_empty()).then(|| value.to_string());
+        }
+    }
+    None
+}
+
+/// Approval policy a Codex session should resume with: the profile file's
+/// top-level `approval_policy`, else the base `config.toml` one, else
+/// `on-request`. Passed explicitly on resume because Codex otherwise restores
+/// whatever policy the thread was recorded with (e.g. `never` from an `exec`
+/// run), which silently rejects every tool call that needs approval.
+pub fn codex_approval_policy(codex_home: &Path, profile: Option<&str>) -> String {
+    const VALID: [&str; 4] = ["untrusted", "on-failure", "on-request", "never"];
+    profile
+        .filter(|p| crate::profiles::valid_name(p))
+        .and_then(|p| {
+            toml_top_level(
+                &codex_home.join(format!("{p}.config.toml")),
+                "approval_policy",
+            )
+        })
+        .or_else(|| toml_top_level(&codex_home.join("config.toml"), "approval_policy"))
+        .filter(|v| VALID.contains(&v.as_str()))
+        .unwrap_or_else(|| "on-request".to_string())
+}
+
+/// Model provider and model a Codex profile resolves to. A profile file that
+/// does not set them inherits the base `config.toml` values.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CodexProfileTarget {
+    pub name: String,
+    pub provider: Option<String>,
+    pub model: Option<String>,
+}
+
+/// Resolve every declared Codex profile to its provider and model.
+pub fn codex_profile_targets(codex_home: &Path) -> Vec<CodexProfileTarget> {
+    let base = codex_home.join("config.toml");
+    let base_provider = toml_top_level(&base, "model_provider");
+    let base_model = toml_top_level(&base, "model");
+    codex_config_profiles(codex_home)
+        .into_iter()
+        .map(|name| {
+            let file = codex_home.join(format!("{name}.config.toml"));
+            CodexProfileTarget {
+                provider: toml_top_level(&file, "model_provider").or_else(|| base_provider.clone()),
+                model: toml_top_level(&file, "model").or_else(|| base_model.clone()),
+                name,
+            }
+        })
+        .collect()
+}
+
 /// Tag a Codex `id` with a native `profile`, or clear the tag when empty. The
 /// accepted set is whatever the user declared in `config.toml` (passed as
 /// `known`), since Codex profiles are user-defined rather than a fixed list.
@@ -124,14 +190,10 @@ pub fn save_codex_session_profile(
     fs::write(session_profiles_path(codex_home), json)
 }
 
-/// Shell launcher for a Claude resume command: the user's `_claude_run_<profile>`
-/// function for a tagged session, or plain `claude` (which honors the global
-/// default) when untagged or the tag is unknown.
-pub fn claude_launcher(profile: Option<&str>) -> String {
-    match profile {
-        Some(p) if PROFILES.contains(&p) => format!("_claude_run_{p}"),
-        _ => "claude".to_string(),
-    }
+/// Resolve a tagged Claude session's launcher without changing the global default.
+/// Invalid or unconfigured tags fail rather than silently using another account.
+pub fn claude_launcher(profile: Option<&str>) -> Result<String, String> {
+    crate::profiles::claude_launcher(profile)
 }
 
 #[cfg(test)]
@@ -157,6 +219,25 @@ mod tests {
         assert_eq!(
             profile_name_from(tmp.path(), ".codex-default-profile").as_deref(),
             Some("work")
+        );
+    }
+
+    #[test]
+    fn claude_profile_tags_accept_custom_names_but_reject_shell_syntax() {
+        let tmp = tempfile::tempdir().unwrap();
+        save_session_profile(tmp.path(), "session", "team-extra").unwrap();
+        assert_eq!(
+            load_session_profiles(tmp.path())
+                .get("session")
+                .map(String::as_str),
+            Some("team-extra")
+        );
+        assert!(save_session_profile(tmp.path(), "session", "team; id").is_err());
+        assert_eq!(
+            load_session_profiles(tmp.path())
+                .get("session")
+                .map(String::as_str),
+            Some("team-extra")
         );
     }
 
@@ -209,5 +290,20 @@ mod tests {
         // Empty clears the tag.
         save_codex_session_profile(tmp.path(), "id-1", "", &known).unwrap();
         assert!(!load_session_profiles(tmp.path()).contains_key("id-1"));
+    }
+
+    #[test]
+    fn codex_approval_policy_prefers_profile_then_base_then_on_request() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert_eq!(codex_approval_policy(tmp.path(), None), "on-request");
+
+        fs::write(tmp.path().join("config.toml"), "approval_policy = \"untrusted\"\n").unwrap();
+        fs::write(tmp.path().join("work.config.toml"), "approval_policy = \"on-failure\"\n").unwrap();
+        fs::write(tmp.path().join("odd.config.toml"), "approval_policy = \"bogus; id\"\n").unwrap();
+        assert_eq!(codex_approval_policy(tmp.path(), None), "untrusted");
+        assert_eq!(codex_approval_policy(tmp.path(), Some("personal")), "untrusted");
+        assert_eq!(codex_approval_policy(tmp.path(), Some("work")), "on-failure");
+        // A value outside Codex's set never reaches the shell command.
+        assert_eq!(codex_approval_policy(tmp.path(), Some("odd")), "on-request");
     }
 }

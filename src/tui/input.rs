@@ -399,11 +399,25 @@ fn handle_conversation(app: &mut App, key: KeyEvent) -> Action {
         KeyCode::Enter => {
             app.refresh_session_profiles();
             if let Some(conv) = &app.conversation {
-                let profile = app
-                    .session_profiles
-                    .get(&conv.session.id)
-                    .map(String::as_str);
-                let launcher = crate::router::claude_launcher(profile);
+                // Codex sessions resolve to a profile compatible with the
+                // provider they were recorded with; Claude uses its tag.
+                let profile = if conv.session.agent == crate::session::Agent::Codex {
+                    app.effective_session_profile(&conv.session)
+                } else {
+                    app.session_profiles.get(&conv.session.id).map(String::as_str)
+                };
+                let claude_profile = if conv.session.agent == crate::session::Agent::Claude {
+                    profile
+                } else {
+                    None
+                };
+                let launcher = match crate::router::claude_launcher(claude_profile) {
+                    Ok(launcher) => launcher,
+                    Err(error) => {
+                        app.set_status(error);
+                        return Action::Continue;
+                    }
+                };
                 let cmd = conv
                     .session
                     .resume_command_with_profiles(&launcher, profile);
@@ -534,7 +548,13 @@ fn handle_fork_select(app: &mut App, key: KeyEvent) -> Action {
             // ID through reconstruction; Cursor starts a context-seeded chat.
             if target == session.agent && session.agent == crate::session::Agent::Claude {
                 let profile = app.session_profiles.get(&session.id).map(String::as_str);
-                let launcher = crate::router::claude_launcher(profile);
+                let launcher = match crate::router::claude_launcher(profile) {
+                    Ok(launcher) => launcher,
+                    Err(error) => {
+                        app.set_status(error);
+                        return Action::Continue;
+                    }
+                };
                 Action::ForkSession {
                     cmd: claude_fork_command(&session, &launcher),
                     title: Some(app.session_terminal_title(&session)),
@@ -548,7 +568,22 @@ fn handle_fork_select(app: &mut App, key: KeyEvent) -> Action {
                 } else {
                     None
                 };
-                match crate::convert::clone_to_other_agent(&session, target) {
+                // Record a Codex copy with the provider of the profile it will
+                // be resumed with, so Codex accepts it on resume.
+                let codex_binding = if target == crate::session::Agent::Codex {
+                    codex_profile
+                        .as_deref()
+                        .or_else(|| app.default_profile_for_agent(target))
+                        .and_then(|p| app.codex_profile_target(p))
+                        .cloned()
+                } else {
+                    None
+                };
+                match crate::convert::clone_to_other_agent_with(
+                    &session,
+                    target,
+                    codex_binding.as_ref(),
+                ) {
                     Ok(result) => {
                         let mut cmd = result.resume_command;
                         let codex_home = crate::codex::get_codex_home();

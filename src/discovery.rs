@@ -110,6 +110,14 @@ fn decode_encoded_dir(encoded: &str) -> String {
 }
 
 /// Parse a single JSONL session file and extract the first user message.
+/// Claude's project directory name for a cwd: every non-alphanumeric
+/// character becomes `-`.
+fn claude_dir_name(cwd: &str) -> String {
+    cwd.chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect()
+}
+
 fn parse_session_file(path: &Path) -> Option<Session> {
     let session_id = path.file_stem()?.to_str()?.to_string();
 
@@ -196,9 +204,19 @@ fn parse_session_file(path: &Path) -> Option<Session> {
         return None;
     }
 
+    let decoded = decode_encoded_dir(&encoded_dir);
+    let decoded_path = Path::new(&decoded);
+
+    // Claude files a session under the directory it was *launched* from, but
+    // `cwd` follows later `cd`s. When the recorded cwd no longer maps to the
+    // project directory, the launch directory is the canonical location: it
+    // is where `claude -r` finds the session and keeps grouping consistent
+    // with the project name.
+    if claude_dir_name(&cwd) != encoded_dir && decoded_path.is_dir() {
+        cwd = decoded.clone();
+    }
+
     let project_name = {
-        let decoded = decode_encoded_dir(&encoded_dir);
-        let decoded_path = Path::new(&decoded);
         if decoded_path.exists() {
             decoded_path
                 .file_name()

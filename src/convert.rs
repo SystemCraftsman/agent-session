@@ -24,6 +24,7 @@ use std::path::{Path, PathBuf};
 use chrono::{Datelike, SecondsFormat, Utc};
 use serde_json::{json, Value};
 
+use crate::router::CodexProfileTarget;
 use crate::codex::{
     get_codex_home, load_codex_conversation, newest_rollout_path, save_codex_title_for_path,
 };
@@ -42,7 +43,20 @@ pub struct CloneResult {
 ///
 /// Claude and Codex targets become native session files (real reconstruction);
 /// a Cursor target is context-seeded into a fresh `cursor-agent` chat.
+#[allow(dead_code)] // library API; the TUI calls the provider-aware variant
 pub fn clone_to_other_agent(session: &Session, target: Agent) -> Result<CloneResult, String> {
+    clone_to_other_agent_with(session, target, None)
+}
+
+/// Like [`clone_to_other_agent`], but a Codex target is recorded with the
+/// provider and model of `codex_target`, the profile it will be resumed with.
+/// Codex binds a thread to its recorded provider and refuses to resume it
+/// under another one, so this keeps the new session resumable.
+pub fn clone_to_other_agent_with(
+    session: &Session,
+    target: Agent,
+    codex_target: Option<&CodexProfileTarget>,
+) -> Result<CloneResult, String> {
     let messages = load_source_conversation(session);
     if messages.is_empty() {
         return Err("source conversation is empty; nothing to clone".to_string());
@@ -57,7 +71,7 @@ pub fn clone_to_other_agent(session: &Session, target: Agent) -> Result<CloneRes
     };
     match target {
         Agent::Claude => write_claude_session(session, &messages),
-        Agent::Codex => write_codex_session(session, &messages, memories.as_deref()),
+        Agent::Codex => write_codex_session(session, &messages, memories.as_deref(), codex_target, None),
         // Cursor targets are context-seeded, not reconstructed into a native
         // file: a same-agent copy reads as a "fork", a cross-agent one as a
         // "seed".
@@ -151,6 +165,8 @@ fn write_codex_session(
     session: &Session,
     messages: &[ConversationMessage],
     memories: Option<&str>,
+    codex_target: Option<&CodexProfileTarget>,
+    suffix_override: Option<&str>,
 ) -> Result<CloneResult, String> {
     let codex_home = get_codex_home();
     let now = Utc::now();
@@ -162,14 +178,13 @@ fn write_codex_session(
     let ts = now.to_rfc3339_opts(SecondsFormat::Millis, true);
 
     let (meta_line, turn_line) = codex_envelope(&codex_home, session, &new_id, &ts);
+    let (meta_line, turn_line) = match codex_target {
+        Some(target) => bind_codex_envelope(meta_line, turn_line, target),
+        None => (meta_line, turn_line),
+    };
 
-    let mut out = String::new();
-    out.push_str(&meta_line);
-    out.push('\n');
-    if let Some(turn) = turn_line {
-        out.push_str(&turn);
-        out.push('\n');
-    }
+    let mut lines: Vec<String> = vec![meta_line];
+    lines.extend(turn_line);
     // Prepend the carried-over Claude memories as a framed context turn so the
     // resumed Codex session starts with the same background knowledge.
     if let Some(mem) = memories {
@@ -181,13 +196,10 @@ fn write_codex_session(
             ),
             timestamp: messages.first().map(|m| m.timestamp).unwrap_or(now),
         };
-        out.push_str(&codex_message_line(&lead));
-        out.push('\n');
+        lines.push(codex_message_line(&lead));
     }
-    for m in messages {
-        out.push_str(&codex_message_line(m));
-        out.push('\n');
-    }
+    lines.extend(messages.iter().map(codex_message_line));
+    let out = number_codex_lines(lines);
 
     // Path: <codex_home>/sessions/YYYY/MM/DD/rollout-<TS>-<uuid>.jsonl
     let dir = codex_home
@@ -207,22 +219,80 @@ fn write_codex_session(
         .map_err(|e| format!("failed to write codex rollout: {e}"))?;
 
     // Same-agent copies are forks; cross-agent transfers are reconstructions.
-    let suffix = if session.agent == Agent::Codex {
+    let suffix = suffix_override.unwrap_or(if session.agent == Agent::Codex {
         "fork"
     } else {
         "reconstruct"
-    };
+    });
     let title = labeled_title(session, suffix).unwrap_or_else(|| format!("session ({suffix})"));
     let _ = save_codex_title_for_path(&codex_home, &path, &title);
 
     let escaped_cwd = session.cwd.replace('\'', "'\\''");
+    let approval = crate::router::codex_approval_policy(&codex_home, None);
     Ok(CloneResult {
         resume_command: format!(
-            "cd '{escaped_cwd}' && codex -c 'tui.terminal_title=[]' resume {new_id}"
+            "cd '{escaped_cwd}' && codex -a {approval} -c 'tui.terminal_title=[]' resume {new_id}"
         ),
         new_id,
         title,
     })
+}
+
+/// Join rollout lines into file content. A paginated rollout (as written by
+/// current Codex releases) needs a sequential `ordinal` on every record or
+/// Codex refuses to resume it; a legacy rollout is written unchanged.
+fn number_codex_lines(lines: Vec<String>) -> String {
+    let paginated = lines
+        .first()
+        .and_then(|l| serde_json::from_str::<Value>(l).ok())
+        .is_some_and(|meta| {
+            meta.get("ordinal").is_some()
+                || meta
+                    .get("payload")
+                    .and_then(|p| p.get("history_mode"))
+                    .and_then(Value::as_str)
+                    == Some("paginated")
+        });
+    let mut out = String::new();
+    for (ordinal, line) in lines.into_iter().enumerate() {
+        let line = if paginated {
+            match serde_json::from_str::<Value>(&line) {
+                Ok(mut v) => {
+                    if let Some(obj) = v.as_object_mut() {
+                        obj.insert("ordinal".to_string(), json!(ordinal));
+                    }
+                    serde_json::to_string(&v).unwrap_or(line)
+                }
+                Err(_) => line,
+            }
+        } else {
+            line
+        };
+        out.push_str(&line);
+        out.push('\n');
+    }
+    out
+}
+
+/// Rewrite the envelope's recorded provider (and model) to match `target`.
+fn bind_codex_envelope(
+    meta_line: String,
+    turn_line: Option<String>,
+    target: &CodexProfileTarget,
+) -> (String, Option<String>) {
+    let rewrite = |line: String, key: &str, value: Option<&String>| -> String {
+        let Some(value) = value else { return line };
+        let Ok(mut v) = serde_json::from_str::<Value>(&line) else {
+            return line;
+        };
+        if let Some(p) = v.get_mut("payload").and_then(|p| p.as_object_mut()) {
+            p.insert(key.to_string(), json!(value));
+        }
+        serde_json::to_string(&v).unwrap_or(line)
+    };
+    let meta_line = rewrite(meta_line, "model_provider", target.provider.as_ref());
+    let turn_line = turn_line.map(|t| rewrite(t, "model", target.model.as_ref()));
+    (meta_line, turn_line)
 }
 
 /// Build the Codex envelope (`session_meta` + optional `turn_context`) for a new
@@ -261,6 +331,10 @@ fn codex_envelope(
                         p.insert("cwd".to_string(), json!(session.cwd));
                         p.insert("timestamp".to_string(), json!(ts));
                         p.remove("forked_from_id");
+                        if p.get("source").and_then(Value::as_str) == Some("exec") {
+                            p.insert("source".to_string(), json!("cli"));
+                            p.insert("originator".to_string(), json!("codex_cli_rs"));
+                        }
                         p.remove("creator_account_id");
                         p.remove("creator_user_id");
                         p.insert(
@@ -275,6 +349,12 @@ fn codex_envelope(
                         obj.insert("timestamp".to_string(), json!(ts));
                         if let Some(p) = obj.get_mut("payload").and_then(|p| p.as_object_mut()) {
                             p.insert("cwd".to_string(), json!(session.cwd));
+                            // The template may be a `codex exec` run (approval
+                            // `never`); never let that leak into a resumable copy.
+                            p.insert(
+                                "approval_policy".to_string(),
+                                json!(crate::router::codex_approval_policy(codex_home, None)),
+                            );
                             p.remove("turn_id");
                             p.remove("summary");
                         }

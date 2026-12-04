@@ -49,6 +49,31 @@ Beyond browsing, you can rename sessions with custom titles, archive sessions ou
 
 New Claude and Codex sessions ask which profile to use. The selected profile is saved as soon as the session appears, so another terminal can list and resume it with the same profile while it is still running. Use `Ctrl-p` to change a session's saved profile.
 
+### Local Profiles
+
+Profile names and account settings belong on your machine, not in the repository.
+
+- **Claude:** Define profile-to-shell-function mappings in `~/.config/agent-session/config.json`. If the file does not define `claude.profiles`, Agent Session discovers `_claude_run_<name>` functions from your interactive shell instead.
+- **Codex:** Profiles are discovered from `<CODEX_HOME>/<name>.config.toml` files. There is no second list to maintain in Agent Session.
+- **Defaults:** Existing shell defaults remain unchanged. Selecting a session's profile never changes the default used by other terminals.
+
+An example local configuration, using your own existing shell functions:
+
+```json
+{
+  "claude": {
+    "profiles": {
+      "primary": "launch_primary_claude",
+      "secondary": "launch_secondary_claude"
+    }
+  }
+}
+```
+
+Mappings accept shell function names, not shell command strings. The selected function runs in an interactive shell, preserving your existing launch setup. Invalid configuration or an unknown configured profile blocks that launch rather than silently selecting another account.
+
+`XDG_CONFIG_HOME` overrides the default `~/.config` directory. `AGENT_SESSION_CONFIG` can point directly to a different JSON file. Keep actual profiles, credentials, and shell configuration outside the repository; this file needs only profile names and function names, never API keys.
+
 ### Theme And Time Filters
 
 Rendering auto-detects a dark or light terminal background, with `--dark` / `--light` overrides. Use `--since 7d` and `--last 50` to scope which sessions load.

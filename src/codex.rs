@@ -63,6 +63,194 @@ pub(crate) fn discover_codex_session_locations(codex_home: &Path) -> Vec<(String
         .collect()
 }
 
+/// Model provider a Codex rollout was recorded with. Codex binds a thread to
+/// this provider permanently and refuses to resume it under another one, so
+/// the browser needs it to pick a compatible profile.
+pub fn recorded_provider(path: &Path) -> Option<String> {
+    let reader = BufReader::new(fs::File::open(path).ok()?);
+    for line in reader.lines().take(50) {
+        let Ok(line) = line else { continue };
+        let Ok(value) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        if value.get("type").and_then(Value::as_str) == Some("session_meta") {
+            return value
+                .get("payload")?
+                .get("model_provider")?
+                .as_str()
+                .filter(|p| !p.is_empty())
+                .map(str::to_string);
+        }
+    }
+    None
+}
+
+/// Outcome of [`rebind_codex_provider`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RebindReport {
+    /// Where the untouched original rollout was copied.
+    pub backup: PathBuf,
+    /// Encrypted reasoning records neutralized (they only decrypt for the
+    /// account that produced them).
+    pub reasoning_dropped: usize,
+    /// Whether Codex's state database row was updated too.
+    pub state_db_updated: bool,
+}
+
+/// Provider names and thread ids are inlined into SQL, so only allow the
+/// characters Codex itself uses for them.
+fn sql_safe(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/'))
+}
+
+/// Move an existing Codex thread to another model provider *in place*, keeping
+/// its id, so switching a session's profile continues the same conversation.
+///
+/// Codex records the provider in the rollout's `session_meta` and in the
+/// `threads` table of its state database and refuses to resume under another
+/// one, so both are rewritten. Encrypted reasoning only decrypts for the
+/// account that produced it, so those records become empty `token_count`
+/// events (ordinals stay intact for paginated history) and are dropped from
+/// compaction replacement history. The original file is backed up first.
+pub fn rebind_codex_provider(
+    codex_home: &Path,
+    rollout: &Path,
+    thread_id: &str,
+    provider: &str,
+    model: Option<&str>,
+) -> Result<RebindReport, String> {
+    if !sql_safe(provider) || !sql_safe(thread_id) || model.is_some_and(|m| !sql_safe(m)) {
+        return Err("unexpected characters in provider, model or thread id".to_string());
+    }
+    let content = fs::read_to_string(rollout).map_err(|e| format!("read rollout: {e}"))?;
+
+    let backup_dir = codex_home.join("agent-session-backups");
+    fs::create_dir_all(&backup_dir).map_err(|e| format!("create backup dir: {e}"))?;
+    let file_name = rollout
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or("rollout has no file name")?;
+    let backup = backup_dir.join(format!(
+        "{}.{}",
+        file_name,
+        Utc::now().format("%Y%m%dT%H%M%S")
+    ));
+    fs::write(&backup, &content).map_err(|e| format!("write backup: {e}"))?;
+
+    let mut lines: Vec<String> = content.lines().map(str::to_string).collect();
+    let last_turn_context = lines.iter().rposition(|l| l.contains("\"turn_context\""));
+    let mut reasoning_dropped = 0;
+    for (index, line) in lines.iter_mut().enumerate() {
+        let Ok(mut value) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let kind = value.get("type").and_then(Value::as_str).unwrap_or("");
+        let payload_kind = value
+            .pointer("/payload/type")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        match (kind, payload_kind) {
+            ("session_meta", _) => {
+                if let Some(p) = value.get_mut("payload").and_then(Value::as_object_mut) {
+                    p.insert("model_provider".into(), Value::from(provider));
+                }
+            }
+            ("turn_context", _) if Some(index) == last_turn_context => {
+                if let (Some(model), Some(p)) =
+                    (model, value.get_mut("payload").and_then(Value::as_object_mut))
+                {
+                    p.insert("model".into(), Value::from(model));
+                }
+            }
+            ("response_item", "reasoning") => {
+                reasoning_dropped += 1;
+                value["type"] = Value::from("event_msg");
+                value["payload"] = serde_json::json!({
+                    "type": "token_count",
+                    "info": null,
+                    "rate_limits": null,
+                });
+            }
+            ("compacted", _) => {
+                if let Some(history) = value
+                    .pointer_mut("/payload/replacement_history")
+                    .and_then(Value::as_array_mut)
+                {
+                    let before = history.len();
+                    history.retain(|item| {
+                        item.get("type").and_then(Value::as_str) != Some("reasoning")
+                            && item.get("encrypted_content").is_none()
+                    });
+                    reasoning_dropped += before - history.len();
+                }
+            }
+            _ => continue,
+        }
+        *line = serde_json::to_string(&value).map_err(|e| format!("encode line: {e}"))?;
+    }
+
+    let mut out = lines.join("\n");
+    out.push('\n');
+    let tmp = rollout.with_extension("jsonl.agent-session.tmp");
+    fs::write(&tmp, out).map_err(|e| format!("write rollout: {e}"))?;
+    fs::rename(&tmp, rollout).map_err(|e| format!("replace rollout: {e}"))?;
+
+    Ok(RebindReport {
+        backup,
+        reasoning_dropped,
+        state_db_updated: update_state_db_provider(codex_home, thread_id, provider, model),
+    })
+}
+
+/// Point the thread's row in Codex's newest `state_<n>.sqlite` at `provider`.
+/// Uses the system `sqlite3` CLI; returns false when it or the row is missing.
+fn update_state_db_provider(
+    codex_home: &Path,
+    thread_id: &str,
+    provider: &str,
+    model: Option<&str>,
+) -> bool {
+    let Some(db) = newest_state_db(codex_home) else {
+        return false;
+    };
+    let model_set = model
+        .map(|m| format!(", model = '{m}'"))
+        .unwrap_or_default();
+    let sql = format!(
+        "UPDATE threads SET model_provider = '{provider}'{model_set} WHERE id = '{thread_id}'; SELECT changes();"
+    );
+    std::process::Command::new("sqlite3")
+        .arg("-cmd")
+        .arg(".timeout 5000")
+        .arg(&db)
+        .arg(&sql)
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .is_some_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "1")
+}
+
+/// Codex versions its state database file name (`state_5.sqlite`, ...).
+fn newest_state_db(codex_home: &Path) -> Option<PathBuf> {
+    fs::read_dir(codex_home)
+        .ok()?
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_str()?.to_string();
+            let version: u32 = name
+                .strip_prefix("state_")?
+                .strip_suffix(".sqlite")?
+                .parse()
+                .ok()?;
+            Some((version, e.path()))
+        })
+        .max_by_key(|(v, _)| *v)
+        .map(|(_, p)| p)
+}
+
 /// Discover archived Codex sessions under `codex_home/sessions-archive/`, where
 /// [`archive_codex_session`] moves rollouts. Empty when nothing is archived.
 pub fn discover_archived_codex_sessions(codex_home: &Path) -> Vec<Session> {

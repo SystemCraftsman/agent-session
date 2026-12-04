@@ -65,3 +65,55 @@ fn empty_directory_returns_empty() {
     let sessions = discover_sessions(&PathBuf::from("/nonexistent/path"));
     assert!(sessions.is_empty());
 }
+
+/// Claude files a session under its launch directory even when a later `cd`
+/// changes the recorded `cwd`. The launch directory must win, otherwise the
+/// session is grouped (and resumed) under a project it does not live in.
+#[test]
+fn claude_session_cwd_follows_launch_directory() {
+    let root = tempfile::Builder::new()
+        .prefix("discovery")
+        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+        .unwrap();
+    let launch = root.path().join("launch");
+    let moved = launch.join("moved");
+    std::fs::create_dir_all(&moved).unwrap();
+
+    let launch_str = launch.to_str().unwrap();
+    let encoded: String = launch_str
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    let home = root.path().join("home");
+    let project = home.join("projects").join(&encoded);
+    std::fs::create_dir_all(&project).unwrap();
+
+    let line = |id: &str, cwd: &str| {
+        format!(
+            r#"{{"type":"user","cwd":"{cwd}","sessionId":"{id}","timestamp":"2026-11-13T10:00:00Z","message":{{"role":"user","content":"hello"}}}}"#
+        )
+    };
+    let moved_id = "44444444-4444-4444-4444-444444444444";
+    let stayed_id = "55555555-5555-5555-5555-555555555555";
+    std::fs::write(
+        project.join(format!("{moved_id}.jsonl")),
+        line(moved_id, moved.to_str().unwrap()),
+    )
+    .unwrap();
+    std::fs::write(
+        project.join(format!("{stayed_id}.jsonl")),
+        line(stayed_id, launch_str),
+    )
+    .unwrap();
+
+    let sessions = discover_sessions(&home);
+    let cwd_of = |id: &str| {
+        sessions
+            .iter()
+            .find(|s| s.id == id)
+            .map(|s| s.cwd.clone())
+            .unwrap()
+    };
+    assert_eq!(cwd_of(moved_id), launch_str);
+    assert_eq!(cwd_of(stayed_id), launch_str);
+}

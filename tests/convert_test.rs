@@ -1,7 +1,10 @@
 use std::path::Path;
 
-use agent_session::codex::{discover_codex_sessions, load_codex_conversation};
-use agent_session::convert::clone_to_other_agent;
+use agent_session::codex::{discover_codex_sessions, load_codex_conversation, recorded_provider};
+use agent_session::convert::{
+    clone_to_other_agent, clone_to_other_agent_with,
+};
+use agent_session::router::codex_profile_targets;
 use agent_session::discovery::load_conversation;
 use agent_session::session::{Agent, MessageRole, Session};
 
@@ -80,7 +83,7 @@ fn clones_claude_session_into_native_codex_rollout() {
 
     let result = clone_to_other_agent(&source, Agent::Codex).expect("clone succeeds");
     assert!(result.resume_command.contains(&format!(
-        "codex -c 'tui.terminal_title=[]' resume {}",
+        "codex -a on-request -c 'tui.terminal_title=[]' resume {}",
         result.new_id
     )));
     assert!(result.resume_command.contains(cwd));
@@ -226,5 +229,85 @@ fn clones_codex_session_into_native_claude_jsonl() {
     );
 
     std::env::remove_var("CLAUDE_HOME");
+    std::env::remove_var("CODEX_HOME");
+}
+
+#[test]
+#[serial]
+fn codex_copies_are_bound_to_the_resume_profile_provider() {
+    let codex_home = tempfile::tempdir().unwrap();
+    std::env::set_var("CODEX_HOME", codex_home.path());
+    std::fs::write(
+        codex_home.path().join("config.toml"),
+        "model_provider = \"base_provider\"\nmodel = \"base-model\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        codex_home.path().join("team.config.toml"),
+        "model_provider = \"team_provider\"\nmodel = \"team-model\"\n\n[model_providers.team_provider]\nname = \"x\"\n",
+    )
+    .unwrap();
+    std::fs::write(codex_home.path().join("solo.config.toml"), "model = \"solo-model\"\n").unwrap();
+
+    let targets = codex_profile_targets(codex_home.path());
+    let team = targets.iter().find(|t| t.name == "team").unwrap();
+    assert_eq!(team.provider.as_deref(), Some("team_provider"));
+    let solo = targets.iter().find(|t| t.name == "solo").unwrap();
+    assert_eq!(solo.provider.as_deref(), Some("base_provider"), "inherits base provider");
+
+    let mut source = write_codex_source(codex_home.path(), "/tmp/codex-provider-project");
+    source.custom_title = Some("Backport".to_string());
+
+    // A fork resumed under `team` must record team's provider and model.
+    let fork = clone_to_other_agent_with(&source, Agent::Codex, Some(team)).unwrap();
+    let fork_path = discover_codex_sessions(codex_home.path())
+        .into_iter()
+        .find(|s| s.id == fork.new_id)
+        .and_then(|s| s.source_path)
+        .unwrap();
+    assert_eq!(
+        recorded_provider(Path::new(&fork_path)).as_deref(),
+        Some("team_provider")
+    );
+    let file = std::fs::read_to_string(&fork_path).unwrap();
+    let turn: serde_json::Value = serde_json::from_str(file.lines().nth(1).unwrap()).unwrap();
+    assert_eq!(turn["payload"]["model"], "team-model");
+
+    std::env::remove_var("CODEX_HOME");
+}
+
+#[test]
+#[serial]
+fn paginated_codex_copies_number_every_record() {
+    let codex_home = tempfile::tempdir().unwrap();
+    std::env::set_var("CODEX_HOME", codex_home.path());
+    let source = write_codex_source(codex_home.path(), "/tmp/codex-paginated-project");
+    // Make the template rollout paginated, as current Codex writes them.
+    let path = source.source_path.clone().unwrap();
+    let numbered: String = std::fs::read_to_string(&path)
+        .unwrap()
+        .lines()
+        .enumerate()
+        .map(|(i, l)| {
+            let mut v: serde_json::Value = serde_json::from_str(l).unwrap();
+            v["ordinal"] = serde_json::json!(i);
+            if i == 0 {
+                v["payload"]["history_mode"] = serde_json::json!("paginated");
+            }
+            format!("{v}\n")
+        })
+        .collect();
+    std::fs::write(&path, numbered).unwrap();
+
+    let result = clone_to_other_agent(&source, Agent::Codex).unwrap();
+    let copy = discover_codex_sessions(codex_home.path())
+        .into_iter()
+        .find(|s| s.id == result.new_id)
+        .unwrap();
+    let content = std::fs::read_to_string(copy.source_path.unwrap()).unwrap();
+    for (i, line) in content.lines().enumerate() {
+        let v: serde_json::Value = serde_json::from_str(line).unwrap();
+        assert_eq!(v["ordinal"], i, "record {i} must carry its ordinal");
+    }
     std::env::remove_var("CODEX_HOME");
 }

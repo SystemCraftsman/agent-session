@@ -25,6 +25,12 @@ impl Agent {
     }
 }
 
+/// Approval policy to resume a Codex session with (see
+/// [`crate::router::codex_approval_policy`]).
+fn codex_approval(profile: Option<&str>) -> String {
+    crate::router::codex_approval_policy(&crate::codex::get_codex_home(), profile)
+}
+
 /// A discovered agent session (Claude, Codex or Cursor) with metadata.
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
@@ -57,8 +63,10 @@ impl Session {
             // through an interactive shell, mirroring the `claude` wrapper.
             Agent::Codex => {
                 format!(
-                    "cd '{}' && codex -c 'tui.terminal_title=[]' resume {}",
-                    escaped_cwd, self.id
+                    "cd '{}' && codex -a {} -c 'tui.terminal_title=[]' resume {}",
+                    escaped_cwd,
+                    codex_approval(None),
+                    self.id
                 )
             }
             // Claude resolves to the user's `claude` shell function when run
@@ -116,8 +124,11 @@ impl Session {
                 Some(p) => {
                     let escaped_cwd = self.cwd.replace('\'', "'\\''");
                     format!(
-                        "cd '{}' && codex --profile {} -c 'tui.terminal_title=[]' resume {}",
-                        escaped_cwd, p, self.id
+                        "cd '{}' && codex --profile {} -a {} -c 'tui.terminal_title=[]' resume {}",
+                        escaped_cwd,
+                        p,
+                        codex_approval(Some(p)),
+                        self.id
                     )
                 }
                 None => self.resume_command(),
@@ -550,7 +561,7 @@ mod tests {
         // Tagged Codex sessions resume with the native `--profile` flag.
         assert_eq!(
             s.resume_command_with_profiles("claude", Some("work")),
-            "cd '/tmp/proj' && codex --profile work -c 'tui.terminal_title=[]' resume id"
+            "cd '/tmp/proj' && codex --profile work -a on-request -c 'tui.terminal_title=[]' resume id"
         );
         // Untagged (or empty) falls back to the plain resume command.
         assert_eq!(
