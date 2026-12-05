@@ -717,3 +717,70 @@ fn move_session_moves_file() {
 
     std::env::remove_var("CLAUDE_HOME");
 }
+
+#[test]
+#[serial]
+fn remote_control_is_added_only_for_configured_claude_profiles() {
+    let _config = ProfileConfigGuard::new(
+        r#"{"claude":{"profiles":{"personal":"_claude_run_personal","work":"_claude_run_work"},"remote_control":["personal"]}}"#,
+    );
+    // Resume reloads profile tags from disk, so tag sessions in a temporary
+    // Claude home that shares the fixture projects.
+    let claude_home = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink(
+        fixture_dir().join("projects"),
+        claude_home.path().join("projects"),
+    )
+    .unwrap();
+    let previous_home = std::env::var_os("CLAUDE_HOME");
+    std::env::set_var("CLAUDE_HOME", claude_home.path());
+    let mut app = make_app(false);
+    let idx = app
+        .display_entries
+        .iter()
+        .position(|entry| app.display_session(entry).agent == Agent::Claude)
+        .unwrap();
+    let id = app.display_session(&app.display_entries[idx]).id.clone();
+
+    let home = claude_home.path().to_path_buf();
+    let resume = |app: &mut App, profile: &str| -> String {
+        agent_session::router::save_session_profile(&home, &id, profile).unwrap();
+        app.enter_conversation(idx);
+        if let Some(conv) = app.conversation.as_mut() {
+            conv.session.custom_title = Some("Rémote 'demo'".into());
+        }
+        app.mode = Mode::Conversation;
+        match handle_input(app, key(KeyCode::Enter)) {
+            Action::CopyCommand { cmd, .. } => cmd,
+            _ => panic!("expected resume"),
+        }
+    };
+    let personal = resume(&mut app, "personal");
+    assert!(
+        personal.contains(&format!("_claude_run_personal -r {id}")),
+        "{personal}"
+    );
+    assert!(
+        personal.ends_with(" --remote-control 'Rémote '\\''demo'\\'''"),
+        "{personal}"
+    );
+    let work = resume(&mut app, "work");
+    assert!(work.contains("_claude_run_work -r"));
+    assert!(!work.contains("--remote-control"), "{work}");
+
+    // New sessions follow the selected profile the same way.
+    app.start_new_session_title("/tmp/rc-project".into(), "personal".into());
+    let edit = app.title_edit.as_mut().unwrap();
+    edit.query = "Fresh".into();
+    edit.cursor = edit.query.len();
+    match handle_input(&mut app, key(KeyCode::Enter)) {
+        Action::NewSession { cmd, .. } => {
+            assert!(cmd.ends_with("_claude_run_personal -n 'Fresh' --remote-control 'Fresh'"))
+        }
+        _ => panic!("expected new session"),
+    }
+    match previous_home {
+        Some(value) => std::env::set_var("CLAUDE_HOME", value),
+        None => std::env::remove_var("CLAUDE_HOME"),
+    }
+}

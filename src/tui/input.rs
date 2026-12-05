@@ -418,9 +418,18 @@ fn handle_conversation(app: &mut App, key: KeyEvent) -> Action {
                         return Action::Continue;
                     }
                 };
-                let cmd = conv
+                let mut cmd = conv
                     .session
                     .resume_command_with_profiles(&launcher, profile);
+                if conv.session.agent == crate::session::Agent::Claude
+                    && crate::router::claude_remote_control(
+                        app.effective_session_profile(&conv.session),
+                    )
+                {
+                    cmd.push_str(&crate::session::remote_control_arg(
+                        conv.session.custom_title.as_deref(),
+                    ));
+                }
                 Action::CopyCommand {
                     cmd,
                     title: Some(app.session_terminal_title(&conv.session)),
@@ -555,8 +564,12 @@ fn handle_fork_select(app: &mut App, key: KeyEvent) -> Action {
                         return Action::Continue;
                     }
                 };
+                let mut cmd = claude_fork_command(&session, &launcher);
+                if crate::router::claude_remote_control(app.effective_session_profile(&session)) {
+                    cmd.push_str(&crate::session::remote_control_arg(None));
+                }
                 Action::ForkSession {
-                    cmd: claude_fork_command(&session, &launcher),
+                    cmd,
                     title: Some(app.session_terminal_title(&session)),
                 }
             } else {

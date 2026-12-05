@@ -52,6 +52,16 @@ pub struct Session {
     pub source_path: Option<String>,
 }
 
+/// Trailing `--remote-control` argument for a Claude launch command, named
+/// after the session title so it shows up under the same name on
+/// claude.ai/code. Appended last so the optional name is never ambiguous.
+pub fn remote_control_arg(title: Option<&str>) -> String {
+    match title.map(str::trim).filter(|t| !t.is_empty()) {
+        Some(title) => format!(" --remote-control '{}'", title.replace('\'', "'\\''")),
+        None => " --remote-control".to_string(),
+    }
+}
+
 impl Session {
     /// Build the shell command to resume this session.
     ///

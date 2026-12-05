@@ -1418,10 +1418,15 @@ impl App {
 
                 let escaped_title = title.replace('\'', "'\\''");
                 self.mode = Mode::Browsing;
+                let remote = if crate::router::claude_remote_control(Some(&profile)) {
+                    crate::session::remote_control_arg(Some(&title))
+                } else {
+                    String::new()
+                };
                 Ok(Some(Action::NewSession {
                     cmd: format!(
-                        "cd '{}' && {} -n '{}'",
-                        escaped_cwd, launcher, escaped_title
+                        "cd '{}' && {} -n '{}'{}",
+                        escaped_cwd, launcher, escaped_title, remote
                     ),
                     title: Some(crate::session::format_title_label(
                         crate::session::Agent::Claude,
@@ -1436,6 +1441,12 @@ impl App {
             TitleEditContext::Fork { session_id, cwd } => {
                 let escaped_cwd = cwd.replace('\'', "'\\''");
                 let launcher = claude_launcher.ok_or("no Claude launcher resolved")?;
+                let remote_control = crate::router::claude_remote_control(
+                    self.session_profiles
+                        .get(&session_id)
+                        .map(String::as_str)
+                        .or(self.profile_label.as_deref()),
+                );
                 if title.is_empty() {
                     let tab_title = self
                         .find_session(&session_id)
@@ -1443,8 +1454,15 @@ impl App {
                     self.mode = state.return_mode;
                     return Ok(Some(Action::ForkSession {
                         cmd: format!(
-                            "cd '{}' && {} -r {} --fork-session",
-                            escaped_cwd, launcher, session_id
+                            "cd '{}' && {} -r {} --fork-session{}",
+                            escaped_cwd,
+                            launcher,
+                            session_id,
+                            if remote_control {
+                                crate::session::remote_control_arg(None)
+                            } else {
+                                String::new()
+                            }
                         ),
                         title: tab_title,
                     }));
@@ -1453,8 +1471,16 @@ impl App {
                 self.mode = state.return_mode;
                 Ok(Some(Action::ForkSession {
                     cmd: format!(
-                        "cd '{}' && {} -r {} --fork-session -n '{}'",
-                        escaped_cwd, launcher, session_id, escaped_title
+                        "cd '{}' && {} -r {} --fork-session -n '{}'{}",
+                        escaped_cwd,
+                        launcher,
+                        session_id,
+                        escaped_title,
+                        if remote_control {
+                            crate::session::remote_control_arg(Some(&title))
+                        } else {
+                            String::new()
+                        }
                     ),
                     title: Some(crate::session::format_title_label(
                         crate::session::Agent::Claude,

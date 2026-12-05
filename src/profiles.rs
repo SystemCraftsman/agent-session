@@ -16,6 +16,10 @@ struct Config {
 #[serde(deny_unknown_fields)]
 struct ClaudeConfig {
     profiles: Option<BTreeMap<String, String>>,
+    /// Profiles whose sessions launch with `--remote-control`. Remote Control
+    /// needs a claude.ai login, so list only subscription profiles here.
+    #[serde(default)]
+    remote_control: Vec<String>,
 }
 
 pub(crate) fn valid_name(name: &str) -> bool {
@@ -39,7 +43,7 @@ pub(crate) fn config_path() -> Result<PathBuf, String> {
     Ok(root.join("agent-session/config.json"))
 }
 
-fn configured_launchers(path: &Path) -> Result<Option<BTreeMap<String, String>>, String> {
+fn read_config(path: &Path) -> Result<Option<Config>, String> {
     let contents = match fs::read_to_string(path) {
         Ok(contents) => contents,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -47,6 +51,19 @@ fn configured_launchers(path: &Path) -> Result<Option<BTreeMap<String, String>>,
     };
     let config: Config = serde_json::from_str(&contents)
         .map_err(|error| format!("Invalid configuration in {}: {error}", path.display()))?;
+    if config.claude.remote_control.iter().any(|p| !valid_name(p)) {
+        return Err(format!(
+            "Invalid Claude remote_control profile name in {}",
+            path.display()
+        ));
+    }
+    Ok(Some(config))
+}
+
+fn configured_launchers(path: &Path) -> Result<Option<BTreeMap<String, String>>, String> {
+    let Some(config) = read_config(path)? else {
+        return Ok(None);
+    };
     if let Some(profiles) = &config.claude.profiles {
         for (profile, launcher) in profiles {
             if !valid_name(profile)
@@ -134,6 +151,23 @@ pub(crate) fn claude_launcher(profile: Option<&str>) -> Result<String, String> {
     launcher_at(&config_path()?, profile)
 }
 
+fn remote_control_at(path: &Path, profile: Option<&str>) -> bool {
+    let Some(profile) = profile else {
+        return false;
+    };
+    // An unreadable or invalid config never turns Remote Control on.
+    read_config(path)
+        .ok()
+        .flatten()
+        .is_some_and(|c| c.claude.remote_control.iter().any(|p| p == profile))
+}
+
+/// Whether Claude sessions under `profile` launch with Remote Control.
+/// Off unless `claude.remote_control` in config.json lists the profile.
+pub(crate) fn claude_remote_control(profile: Option<&str>) -> bool {
+    config_path().is_ok_and(|path| remote_control_at(&path, profile))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -188,6 +222,29 @@ mod tests {
             assert!(configured_launchers(&path).is_err());
             assert!(launcher_at(&path, Some("primary")).is_err());
         }
+    }
+
+    #[test]
+    fn remote_control_is_opt_in_per_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        assert!(!remote_control_at(&path, Some("personal")), "no config");
+        fs::write(
+            &path,
+            r#"{"claude":{"profiles":{"personal":"run_p","work":"run_w"},"remote_control":["personal"]}}"#,
+        )
+        .unwrap();
+        assert!(remote_control_at(&path, Some("personal")));
+        assert!(!remote_control_at(&path, Some("work")));
+        assert!(!remote_control_at(&path, None));
+        // Existing configs without the key keep working with Remote Control off.
+        fs::write(&path, r#"{"claude":{"profiles":{"personal":"run_p"}}}"#).unwrap();
+        assert!(!remote_control_at(&path, Some("personal")));
+        assert_eq!(launcher_at(&path, Some("personal")).unwrap(), "run_p");
+        // Invalid entries are rejected and never enable Remote Control.
+        fs::write(&path, r#"{"claude":{"remote_control":["personal; id"]}}"#).unwrap();
+        assert!(!remote_control_at(&path, Some("personal; id")));
+        assert!(configured_launchers(&path).is_err());
     }
 
     #[test]

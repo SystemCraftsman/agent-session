@@ -196,6 +196,11 @@ pub fn claude_launcher(profile: Option<&str>) -> Result<String, String> {
     crate::profiles::claude_launcher(profile)
 }
 
+/// Whether Claude sessions under `profile` launch with `--remote-control`.
+pub fn claude_remote_control(profile: Option<&str>) -> bool {
+    crate::profiles::claude_remote_control(profile)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

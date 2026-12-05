@@ -65,10 +65,13 @@ An example local configuration, using your own existing shell functions:
     "profiles": {
       "primary": "launch_primary_claude",
       "secondary": "launch_secondary_claude"
-    }
+    },
+    "remote_control": ["primary"]
   }
 }
 ```
+
+`remote_control` lists the Claude profiles whose sessions launch with `--remote-control`, so they also appear on claude.ai/code under the session title. Remote Control requires a claude.ai login, so list only subscription profiles, never Vertex, Bedrock, or API key profiles. It is off for every profile unless listed. Codex is unaffected.
 
 Mappings accept shell function names, not shell command strings. The selected function runs in an interactive shell, preserving your existing launch setup. Invalid configuration or an unknown configured profile blocks that launch rather than silently selecting another account.
 
