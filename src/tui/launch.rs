@@ -81,7 +81,6 @@ impl NewSessionLaunch {
                     })
                     .collect()
             }
-            Agent::Cursor => Vec::new(),
         }
     }
 
@@ -112,7 +111,6 @@ impl NewSessionLaunch {
                 let known = crate::router::codex_config_profiles(&self.home);
                 crate::router::save_codex_session_profile(&self.home, id, &self.profile, &known)
             }
-            Agent::Cursor => return Ok(true),
         }
         .map_err(|error| error.to_string())?;
         Ok(true)
@@ -239,7 +237,6 @@ mod tests {
                     .join(format!("{id}.jsonl")),
                 serde_json::json!({"type": "user", "cwd": cwd}),
             ),
-            Agent::Cursor => unreachable!(),
         };
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, format!("{body}\n")).unwrap();

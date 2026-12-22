@@ -17,13 +17,12 @@ fn agent_badge(agent: Agent) -> (&'static str, Color) {
     match agent {
         Agent::Claude => ("[CLAUDE] ", Color::Blue),
         Agent::Codex => ("[CODEX] ", Color::Magenta),
-        Agent::Cursor => ("[CURSOR] ", Color::Cyan),
     }
 }
 
 /// Return the effective profile badge, including its leading space, for a
 /// Claude or Codex session. Explicit tags override the shell default before
-/// this helper is called. Cursor sessions never draw a profile badge.
+/// this helper is called.
 fn profile_badge(session: &crate::session::Session, profile: Option<&str>) -> (String, Color) {
     if !matches!(session.agent, Agent::Claude | Agent::Codex) {
         return (String::new(), Color::Reset);
@@ -521,13 +520,9 @@ fn render_fork_picker(frame: &mut Frame, app: &App, area: Rect) {
         let name = match agent {
             crate::session::Agent::Claude => "Claude",
             crate::session::Agent::Codex => "Codex",
-            crate::session::Agent::Cursor => "Cursor",
         };
-        // Cursor is cloud-backed, so any Cursor target is context-seeded ("seed").
         // Claude forks natively; Codex forks use a reconstructed rollout.
-        let kind = if *agent == crate::session::Agent::Cursor {
-            "seed"
-        } else if *agent == state.session.agent {
+        let kind = if *agent == state.session.agent {
             "fork"
         } else {
             "reconstruct"
@@ -556,7 +551,7 @@ fn render_fork_picker(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_widget(paragraph, popup_area);
 }
 
-/// Render the agent picker for a new session (Claude / Codex / Cursor).
+/// Render the agent picker for a new session (Claude / Codex).
 fn render_new_agent_picker(frame: &mut Frame, app: &App, area: Rect) {
     let state = match &app.new_session_state {
         Some(s) => s,

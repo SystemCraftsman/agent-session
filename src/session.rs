@@ -10,17 +10,14 @@ pub enum Agent {
     Claude,
     /// OpenAI Codex CLI (`~/.codex/sessions`).
     Codex,
-    /// Cursor CLI / cursor-agent (`~/.cursor/projects`).
-    Cursor,
 }
 
 impl Agent {
-    /// Human-readable agent name (`Claude`, `Codex`, `Cursor`).
+    /// Human-readable agent name (`Claude`, `Codex`).
     pub fn label(self) -> &'static str {
         match self {
             Agent::Claude => "Claude",
             Agent::Codex => "Codex",
-            Agent::Cursor => "Cursor",
         }
     }
 }
@@ -31,7 +28,7 @@ fn codex_approval(profile: Option<&str>) -> String {
     crate::router::codex_approval_policy(&crate::codex::get_codex_home(), profile)
 }
 
-/// A discovered agent session (Claude, Codex or Cursor) with metadata.
+/// A discovered agent session (Claude or Codex) with metadata.
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
 pub struct Session {
@@ -91,11 +88,6 @@ impl Session {
                 }
                 _ => format!("cd '{}' && claude -r {}", escaped_cwd, self.id),
             },
-            // Cursor resolves to the user's `cursor-agent` binary. Resume is
-            // keyed by chat id; cursor-agent has no title flag on resume.
-            Agent::Cursor => {
-                format!("cd '{}' && cursor-agent --resume {}", escaped_cwd, self.id)
-            }
         }
     }
 
@@ -123,7 +115,7 @@ impl Session {
     /// Like [`Session::resume_command_with`], but also honours a native Codex
     /// `--profile` for Codex sessions: a tagged Codex session resumes with
     /// `codex --profile <name> resume <id>`. Claude still uses its shell
-    /// launcher and Cursor is unaffected.
+    /// launcher.
     pub fn resume_command_with_profiles(
         &self,
         claude_launcher: &str,
@@ -146,11 +138,6 @@ impl Session {
             _ => self.resume_command_with(claude_launcher),
         }
     }
-    /// Short terminal label using provider and title. The message portion is
-    /// normalized and truncated to a sensible width.
-    pub fn title_label(&self) -> String {
-        self.title_label_with_profile(None)
-    }
 
     /// Build a terminal label such as `[CODEX] Refactor module [work]`.
     pub fn title_label_with_profile(&self, profile: Option<&str>) -> String {
@@ -169,7 +156,7 @@ impl Session {
 pub fn format_title_label(agent: Agent, title: &str, profile: Option<&str>) -> String {
     let normalized = title.split_whitespace().collect::<Vec<_>>().join(" ");
     let truncated: String = if normalized.chars().count() > 60 {
-        match [" (fork)", " (seed)", " (reconstruct)"]
+        match [" (fork)", " (reconstruct)"]
             .iter()
             .find(|suffix| normalized.ends_with(**suffix))
         {
@@ -520,27 +507,27 @@ mod tests {
             Some("Refactor payments"),
             "ignored first message",
         );
-        assert_eq!(s.title_label(), "[CODEX] Refactor payments");
+        assert_eq!(s.title_label_with_profile(None), "[CODEX] Refactor payments");
     }
 
     #[test]
     fn title_label_falls_back_to_first_message() {
         let s = session(Agent::Claude, None, "  Fix the flaky test  ");
-        assert_eq!(s.title_label(), "[CLAUDE] Fix the flaky test");
+        assert_eq!(s.title_label_with_profile(None), "[CLAUDE] Fix the flaky test");
     }
 
     #[test]
     fn title_label_truncates_long_text_to_60_chars() {
         let long = "x".repeat(200);
-        let s = session(Agent::Cursor, None, &long);
-        let expected = format!("[CURSOR] {}", "x".repeat(60));
-        assert_eq!(s.title_label(), expected);
+        let s = session(Agent::Codex, None, &long);
+        let expected = format!("[CODEX] {}", "x".repeat(60));
+        assert_eq!(s.title_label_with_profile(None), expected);
     }
 
     #[test]
     fn title_label_handles_empty_text() {
-        let s = session(Agent::Cursor, Some("   "), "");
-        assert_eq!(s.title_label(), "[CURSOR] session");
+        let s = session(Agent::Codex, Some("   "), "");
+        assert_eq!(s.title_label_with_profile(None), "[CODEX] session");
     }
 
     #[test]
@@ -562,7 +549,7 @@ mod tests {
     #[test]
     fn title_label_flattens_whitespace_for_terminal_safety() {
         let s = session(Agent::Claude, None, "Fix\nTurkish  text");
-        assert_eq!(s.title_label(), "[CLAUDE] Fix Turkish text");
+        assert_eq!(s.title_label_with_profile(None), "[CLAUDE] Fix Turkish text");
     }
 
     #[test]

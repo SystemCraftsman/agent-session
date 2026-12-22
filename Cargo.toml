@@ -3,11 +3,11 @@ name = "agent-session"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.80.0"
-description = "Fast TUI for browsing, forking, and transferring AI coding sessions across Claude, Codex, and Cursor"
+description = "Fast TUI for browsing, forking, and transferring AI coding sessions across Claude and Codex"
 license = "MIT"
 repository = "https://github.com/SystemCraftsman/agent-session"
 readme = "README.md"
-keywords = ["claude", "codex", "cursor", "cli", "tui"]
+keywords = ["claude", "codex", "cli", "tui"]
 categories = ["command-line-utilities"]
 homepage = "https://github.com/SystemCraftsman/agent-session"
 

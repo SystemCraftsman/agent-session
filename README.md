@@ -1,22 +1,21 @@
 # Agent Session
 
-A fast terminal UI for browsing, searching, replaying, forking, and transferring your AI coding sessions across **Claude Code**, **Codex CLI**, and **Cursor CLI**, all from one place.
+A fast terminal UI for browsing, searching, replaying, forking, and transferring your AI coding sessions across **Claude Code** and **Codex CLI**, all from one place.
 
 ## Overview
 
-Every coding agent stores its own conversation history in its own format and its own directory. Agent Session reads all of them, merges the sessions into a single searchable list, and lets you jump back into any of them with one keypress. It also lets you carry a conversation from one agent into another, so work you started in Claude can continue in Codex or Cursor.
+Every coding agent stores its own conversation history in its own format and its own directory. Agent Session reads both, merges the sessions into a single searchable list, and lets you jump back into any of them with one keypress. It also lets you carry a conversation from one agent into another, so work you started in Claude can continue in Codex, and the other way around.
 
 Built in Rust for instant startup, it discovers and renders thousands of sessions in well under a second by parsing transcripts in parallel.
 
 ## Supported Agents
 
-Agent Session discovers sessions from all three agents automatically and tags each one with a colored badge in the list.
+Agent Session discovers sessions from both agents automatically and tags each one with a colored badge in the list.
 
 | Agent  | Source directory        | Resume mechanism                          |
 |--------|-------------------------|-------------------------------------------|
 | Claude | `~/.claude/projects/`   | `claude -r <id>` (native)                 |
 | Codex  | `~/.codex/sessions/`    | `codex resume <id>` (native)              |
-| Cursor | `~/.cursor/projects/`   | `cursor-agent --resume <id>` (cloud)      |
 
 ## Features
 
@@ -24,7 +23,7 @@ The tool is organized around a single-line-per-session browser that flows straig
 
 ### Unified Multi-Agent Browser
 
-All Claude, Codex, and Cursor sessions appear in one list, newest first, each with an agent badge, project name, git branch, and relative timestamp. You can view sessions flat or grouped by project.
+All Claude and Codex sessions appear in one list, newest first, each with an agent badge, project name, git branch, and relative timestamp. You can view sessions flat or grouped by project.
 
 ### Seamless Search
 
@@ -36,12 +35,9 @@ Press Enter on a session to open the conversation viewer, which renders the full
 
 ### Cross-Agent Transfer And Fork
 
-This is what sets Agent Session apart from a single-agent history viewer. From the fork picker you can clone any session into any of the three agents:
+This is what sets Agent Session apart from a single-agent history viewer. From the fork picker you can clone any session into either agent. The conversation is reconstructed into a real, native session file that the target's own CLI can resume directly.
 
-- **Claude and Codex targets** are reconstructed into a real, native session file that the target's own CLI can resume directly.
-- **Cursor targets** are context-seeded: because Cursor resumes from its own cloud, the source transcript is written to an import file and a fresh `cursor-agent` chat is launched pre-instructed to read it and continue.
-
-Titles travel with the clone: a same-agent copy is labeled `(fork)` and a cross-agent copy is labeled `(reconstruct)`, matching across all three agents.
+Titles travel with the clone: a same-agent copy is labeled `(fork)` and a cross-agent copy is labeled `(reconstruct)`.
 
 ### Session Management
 
@@ -144,7 +140,7 @@ Action shortcuts use a `Ctrl` prefix so that plain typing always goes to the sea
 2. **Parsing** extracts the first message, timestamp, project, and git branch, cleaning agent-specific markup as it goes.
 3. **Display** shows one line per session, left-aligned project and message with a right-aligned timestamp.
 4. **Deep search** scans full conversation content in the background after a short debounce and merges those matches into the list.
-5. **Transfer** reconstructs native session files for Claude and Codex, and context-seeds a fresh chat for Cursor.
+5. **Transfer** reconstructs native session files for Claude and Codex.
 
 ## Storage Locations
 
@@ -154,9 +150,7 @@ Agent Session reads each agent's own history and keeps its small amount of extra
 |-----------------------------------------------|------------------------------------------|
 | `~/.claude/projects/`                         | Claude session transcripts (read)        |
 | `~/.codex/sessions/`                          | Codex session rollouts (read)            |
-| `~/.cursor/projects/`                         | Cursor session transcripts (read)        |
-| `<agent-home>/agent-session-titles.json`      | Custom title sidecar (Codex, Cursor)     |
-| `~/.cursor/agent-session-imports/`            | Import docs written for Cursor seeding    |
+| `~/.codex/agent-session-titles.json`          | Custom titles of Codex sessions          |
 
 ## License
 

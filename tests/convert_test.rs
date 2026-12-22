@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use agent_session::codex::{discover_codex_sessions, load_codex_conversation, recorded_provider};
 use agent_session::convert::{
@@ -309,5 +309,61 @@ fn paginated_codex_copies_number_every_record() {
         let v: serde_json::Value = serde_json::from_str(line).unwrap();
         assert_eq!(v["ordinal"], i, "record {i} must carry its ordinal");
     }
+    std::env::remove_var("CODEX_HOME");
+}
+
+fn files_under(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                out.extend(files_under(&p));
+            } else {
+                out.push(p);
+            }
+        }
+    }
+    out
+}
+
+#[test]
+#[serial]
+fn reconstructed_codex_session_carries_claude_memories() {
+    let claude_home = tempfile::tempdir().unwrap();
+    let codex_home = tempfile::tempdir().unwrap();
+    std::env::set_var("CLAUDE_HOME", claude_home.path());
+    std::env::set_var("CODEX_HOME", codex_home.path());
+
+    let cwd = "/tmp/clone-proj-claude-to-codex-mem";
+    let source = write_claude_source(claude_home.path(), cwd);
+
+    let proj = claude_home.path().join("projects").join(encode(cwd));
+    let mem_dir = proj.join("memory");
+    std::fs::create_dir_all(&mem_dir).unwrap();
+    std::fs::write(
+        mem_dir.join("constraint.md"),
+        "The payment module must stay backwards compatible.\n",
+    )
+    .unwrap();
+
+    clone_to_other_agent(&source, Agent::Codex).expect("reconstruct succeeds");
+
+    // The reconstructed rollout embeds the carried-over memory as a leading turn.
+    let rollout = files_under(&codex_home.path().join("sessions"))
+        .into_iter()
+        .find(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .map(|n| n.starts_with("rollout-") && n.ends_with(".jsonl"))
+                .unwrap_or(false)
+        })
+        .expect("codex rollout written");
+    let body = std::fs::read_to_string(&rollout).unwrap();
+    assert!(body.contains("Context carried over from the prior Claude session"));
+    assert!(body.contains("The payment module must stay backwards compatible."));
+    assert!(body.contains("Refactor the payment module."));
+
+    std::env::remove_var("CLAUDE_HOME");
     std::env::remove_var("CODEX_HOME");
 }

@@ -310,7 +310,7 @@ pub struct ForkState {
 }
 
 /// State for the agent picker shown when starting a new session, so the user
-/// chooses which AI (Claude / Codex / Cursor) to launch.
+/// chooses which AI (Claude / Codex) to launch.
 pub struct NewSessionState {
     pub cwd: String,
     pub options: Vec<crate::session::Agent>,
@@ -439,7 +439,7 @@ pub struct App {
     /// Per-session profile tags (session id -> profile), loaded from the sidecar.
     pub session_profiles: HashMap<String, String>,
     last_profile_refresh: Instant,
-    /// Running Claude sessions by ID. Codex and Cursor have no live status.
+    /// Running Claude sessions by ID. Codex has no live status.
     pub live: HashMap<String, crate::live::LiveSession>,
     last_live_refresh: Option<Instant>,
     /// The open conversation is running elsewhere and the user has been told,
@@ -683,7 +683,6 @@ impl App {
         let session = self.display_session(entry).clone();
         let messages = match session.agent {
             crate::session::Agent::Codex => crate::codex::load_codex_conversation(&session),
-            crate::session::Agent::Cursor => crate::cursor::load_cursor_conversation(&session),
             crate::session::Agent::Claude => {
                 let claude_home = get_claude_home();
                 load_conversation(&claude_home, &session)
@@ -751,13 +750,6 @@ impl App {
                 let dst = archive_dir.join(format!("{}.jsonl", session.id));
                 std::fs::rename(&src, &dst).map_err(|e| format!("failed to move session: {e}"))?;
             }
-            crate::session::Agent::Cursor => {
-                let source = session
-                    .source_path
-                    .as_deref()
-                    .ok_or("cursor session missing source path")?;
-                crate::cursor::archive_cursor_session(source)?;
-            }
         }
 
         let label = session.first_message.chars().take(40).collect::<String>();
@@ -801,19 +793,14 @@ impl App {
 
         let claude_home = get_claude_home();
         let codex_home = crate::codex::get_codex_home();
-        let cursor_home = crate::cursor::get_cursor_home();
 
         let mut sessions = if self.viewing_archived {
             let mut s = crate::discovery::discover_archived_sessions(&claude_home);
             s.extend(crate::codex::discover_archived_codex_sessions(&codex_home));
-            s.extend(crate::cursor::discover_archived_cursor_sessions(
-                &cursor_home,
-            ));
             s
         } else {
             let mut s = crate::discovery::discover_sessions(&claude_home);
             s.extend(crate::codex::discover_codex_sessions(&codex_home));
-            s.extend(crate::cursor::discover_cursor_sessions(&cursor_home));
             s
         };
         sessions.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
@@ -855,13 +842,6 @@ impl App {
                 let dst = live_dir.join(format!("{}.jsonl", session.id));
                 std::fs::rename(&src, &dst)
                     .map_err(|e| format!("failed to restore session: {e}"))?;
-            }
-            crate::session::Agent::Cursor => {
-                let source = session
-                    .source_path
-                    .as_deref()
-                    .ok_or("cursor session missing source path")?;
-                crate::cursor::restore_cursor_session(source)?;
             }
         }
 
@@ -947,9 +927,9 @@ impl App {
             self.set_status("Cannot fork: session has no working directory".to_string());
             return;
         }
-        // Offer the source agent first, then the other two agents.
+        // Offer the source agent first, then the other agent.
         use crate::session::Agent;
-        let all = [Agent::Claude, Agent::Codex, Agent::Cursor];
+        let all = [Agent::Claude, Agent::Codex];
         let mut options = vec![session.agent];
         options.extend(all.into_iter().filter(|a| *a != session.agent));
         self.fork_state = Some(ForkState {
@@ -994,10 +974,6 @@ impl App {
                     return;
                 }
                 names
-            }
-            crate::session::Agent::Cursor => {
-                self.set_status("Profiles apply to Claude and Codex sessions only".to_string());
-                return;
             }
         };
         let session_id = session.id.clone();
@@ -1191,15 +1167,6 @@ impl App {
                 std::fs::remove_file(&src)
                     .map_err(|e| format!("failed to remove original session file: {e}"))?;
             }
-            crate::session::Agent::Cursor => {
-                // Cursor derives cwd from the transcript's project dir, so a
-                // "move" relocates the chat's transcript under the target dir.
-                let source = session
-                    .source_path
-                    .as_deref()
-                    .ok_or("cursor session missing source path")?;
-                crate::cursor::move_cursor_session(source, target_cwd)?;
-            }
         }
 
         let label = session.first_message.chars().take(40).collect::<String>();
@@ -1251,12 +1218,12 @@ impl App {
     }
 
     /// Start the agent picker for a new session in `cwd`, letting the user choose
-    /// which AI (Claude / Codex / Cursor) to launch.
+    /// which AI (Claude / Codex) to launch.
     pub fn start_new_session(&mut self, cwd: String) {
         use crate::session::Agent;
         self.new_session_state = Some(NewSessionState {
             cwd,
-            options: vec![Agent::Claude, Agent::Codex, Agent::Cursor],
+            options: vec![Agent::Claude, Agent::Codex],
             selected: 0,
         });
         self.mode = Mode::NewSelectAgent;
@@ -1275,7 +1242,6 @@ impl App {
             crate::session::Agent::Codex => {
                 crate::router::codex_config_profiles(&crate::codex::get_codex_home())
             }
-            crate::session::Agent::Cursor => return,
         };
         if options.is_empty() {
             self.set_status(format!("No {} profiles configured", agent.label()));
@@ -1376,13 +1342,6 @@ impl App {
                             &title,
                         )?;
                     }
-                    crate::session::Agent::Cursor => {
-                        crate::cursor::save_cursor_title(
-                            &crate::cursor::get_cursor_home(),
-                            &session.id,
-                            &title,
-                        )?;
-                    }
                 }
                 self.update_session_title(
                     &session,
@@ -1411,7 +1370,7 @@ impl App {
                 }
 
                 // A new session is always Claude, so uniqueness is scoped to
-                // Claude sessions; the same title on a Codex/Cursor session is
+                // Claude sessions; the same title on a Codex session is
                 // intentional (cross-agent clustering) and must not block.
                 let duplicate = self.title_conflicts(&title, crate::session::Agent::Claude, None);
                 if duplicate {
@@ -1576,7 +1535,6 @@ impl App {
         match agent {
             crate::session::Agent::Claude => self.profile_label.as_deref(),
             crate::session::Agent::Codex => self.codex_profile_label.as_deref(),
-            crate::session::Agent::Cursor => None,
         }
     }
 
@@ -1942,7 +1900,6 @@ pub fn run(
                             let home = match agent {
                                 crate::session::Agent::Claude => get_claude_home(),
                                 crate::session::Agent::Codex => crate::codex::get_codex_home(),
-                                crate::session::Agent::Cursor => crate::cursor::get_cursor_home(),
                             };
                             new_session_launch =
                                 Some(NewSessionLaunch::new(agent, profile, cwd, home));
@@ -2012,8 +1969,7 @@ pub fn run(
             eprintln!("{warning}");
         }
         // Stamp before starting the shell and again after its preexec hooks.
-        // Codex launches disable its own replacement; Cursor seed prompts also
-        // lead with this name.
+        // Codex launches disable its own replacement.
         let launch_cmd = if let Some(title) = title.as_deref().filter(|t| !t.is_empty()) {
             let _ = execute!(std::io::stdout(), crossterm::terminal::SetTitle(title));
             let escaped_title = title.replace('\'', "'\\''");
@@ -2265,10 +2221,10 @@ mod title_conflict_tests {
     #[test]
     fn new_claude_title_conflicts_only_with_claude() {
         let app = app_with(vec![
-            session("a", Agent::Cursor, Some("dev")),
+            session("a", Agent::Codex, Some("dev")),
             session("b", Agent::Claude, Some("taken")),
         ]);
-        // New sessions are Claude: "dev" is free (only a Cursor holds it), but
+        // New sessions are Claude: "dev" is free (only a Codex session holds it), but
         // "taken" collides with an existing Claude session.
         assert!(!app.title_conflicts("dev", Agent::Claude, None));
         assert!(app.title_conflicts("taken", Agent::Claude, None));

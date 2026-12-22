@@ -1,6 +1,5 @@
 mod codex;
 mod convert;
-mod cursor;
 mod discovery;
 mod filter;
 mod live;
@@ -17,7 +16,7 @@ use clap::Parser;
 use discovery::{apply_filters, discover_sessions, get_claude_home};
 
 /// Fast TUI for browsing, forking, and transferring AI coding sessions
-/// across Claude, Codex, and Cursor.
+/// across Claude and Codex.
 #[derive(Parser, Debug)]
 #[command(
     name = "agent-session",
@@ -77,23 +76,19 @@ fn main() {
     let projects_dir = claude_home.join("projects");
     let codex_home = codex::get_codex_home();
     let codex_sessions_dir = codex_home.join("sessions");
-    let cursor_home = cursor::get_cursor_home();
-    let cursor_projects_dir = cursor_home.join("projects");
 
-    if !projects_dir.is_dir() && !codex_sessions_dir.is_dir() && !cursor_projects_dir.is_dir() {
+    if !projects_dir.is_dir() && !codex_sessions_dir.is_dir() {
         eprintln!(
-            "No sessions found (looked in {}, {} and {})",
+            "No sessions found (looked in {} and {})",
             projects_dir.display(),
-            codex_sessions_dir.display(),
-            cursor_projects_dir.display()
+            codex_sessions_dir.display()
         );
         std::process::exit(2);
     }
 
     let mut sessions = discover_sessions(&claude_home);
     sessions.extend(codex::discover_codex_sessions(&codex_home));
-    sessions.extend(cursor::discover_cursor_sessions(&cursor_home));
-    // Merge all agents into a single newest-first list.
+    // Merge both agents into a single newest-first list.
     sessions.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
 
     // Apply --since filter

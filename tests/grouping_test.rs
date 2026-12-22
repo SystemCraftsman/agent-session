@@ -279,7 +279,7 @@ fn reconstruct_clones_cluster_with_recent_on_top() {
             cwd: cwd.into(),
             project_exists: false,
             custom_title: Some("cc-session development (reconstruct)".into()),
-            agent: Agent::Cursor,
+            agent: Agent::Claude,
             source_path: None,
         },
         Session {

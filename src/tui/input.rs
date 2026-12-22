@@ -571,7 +571,7 @@ fn handle_fork_select(app: &mut App, key: KeyEvent) -> Action {
             let target = state.options[state.selected];
             let session = state.session;
             // Only Claude uses its CLI's native fork. Codex gets a new rollout
-            // ID through reconstruction; Cursor starts a context-seeded chat.
+            // ID through reconstruction.
             if target == session.agent && session.agent == crate::session::Agent::Claude {
                 let profile = app.session_profiles.get(&session.id).map(String::as_str);
                 let launcher = match crate::router::claude_launcher(profile) {
@@ -590,7 +590,7 @@ fn handle_fork_select(app: &mut App, key: KeyEvent) -> Action {
                     title: Some(app.session_terminal_title(&session)),
                 }
             } else {
-                // Reconstruct (Claude/Codex targets) or context-seed (Cursor).
+                // Reconstruct a native session for the target agent.
                 let codex_profile = if session.agent == crate::session::Agent::Codex
                     && target == crate::session::Agent::Codex
                 {
@@ -703,27 +703,8 @@ fn handle_new_agent_select(app: &mut App, key: KeyEvent) -> Action {
             };
             let agent = state.options[state.selected];
             let cwd = state.cwd;
-            let escaped_cwd = cwd.replace('\'', "'\\''");
-            match agent {
-                crate::session::Agent::Claude | crate::session::Agent::Codex => {
-                    app.start_new_session_profile(agent, cwd);
-                    Action::Continue
-                }
-                crate::session::Agent::Cursor => {
-                    app.mode = Mode::Browsing;
-                    Action::NewSession {
-                        cmd: format!("cd '{escaped_cwd}' && cursor-agent"),
-                        title: Some(crate::session::format_title_label(
-                            crate::session::Agent::Cursor,
-                            "session",
-                            None,
-                        )),
-                        agent: crate::session::Agent::Cursor,
-                        profile: None,
-                        cwd,
-                    }
-                }
-            }
+            app.start_new_session_profile(agent, cwd);
+            Action::Continue
         }
         KeyCode::Down | KeyCode::Char('j') => {
             if let Some(state) = &mut app.new_session_state {
@@ -783,7 +764,6 @@ fn handle_new_profile_select(app: &mut App, key: KeyEvent) -> Action {
                         cwd: state.cwd,
                     }
                 }
-                crate::session::Agent::Cursor => Action::Continue,
             }
         }
         KeyCode::Down | KeyCode::Char('j') => {

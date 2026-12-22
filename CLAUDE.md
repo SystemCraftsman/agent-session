@@ -4,7 +4,7 @@
 - Rust (stable, 2021 edition, MSRV 1.80.0)
 - ratatui 0.30, crossterm 0.29, clap 4.5, syntect 5.3, termbg 0.6
 - rayon 1.11, regex 1, serde/serde_json 1.0, chrono 0.4
-- Reads Claude, Codex, and Cursor session directories
+- Reads Claude and Codex session directories
 
 ## Commands
 
