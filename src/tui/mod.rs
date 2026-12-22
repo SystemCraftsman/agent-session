@@ -439,6 +439,12 @@ pub struct App {
     /// Per-session profile tags (session id -> profile), loaded from the sidecar.
     pub session_profiles: HashMap<String, String>,
     last_profile_refresh: Instant,
+    /// Running Claude sessions by ID. Codex and Cursor have no live status.
+    pub live: HashMap<String, crate::live::LiveSession>,
+    last_live_refresh: Option<Instant>,
+    /// The open conversation is running elsewhere and the user has been told,
+    /// so the next Enter resumes it anyway.
+    pub resume_confirmed: bool,
     /// Declared Codex profiles with the provider and model each resolves to.
     pub codex_profile_targets: Vec<crate::router::CodexProfileTarget>,
     /// Provider each Codex session was recorded with (session id -> provider).
@@ -512,6 +518,9 @@ impl App {
             },
             viewing_archived: false,
             last_profile_refresh: Instant::now(),
+            live: HashMap::new(),
+            last_live_refresh: None,
+            resume_confirmed: false,
             codex_profile_targets: crate::router::codex_profile_targets(
                 &crate::codex::get_codex_home(),
             ),
@@ -683,6 +692,7 @@ impl App {
 
         let initial_search_terms = crate::filter::parse_keywords(&self.filter_query);
 
+        self.resume_confirmed = false;
         self.conversation = Some(ConversationState {
             session,
             messages,
@@ -1745,10 +1755,97 @@ impl App {
         self.last_profile_refresh = Instant::now();
     }
 
+    /// Reread which Claude sessions are running and what they are doing.
+    pub fn refresh_live(&mut self) {
+        self.refresh_live_from(&crate::live::claude_config_dirs(), &get_claude_home());
+    }
+
+    fn refresh_live_from(&mut self, config_dirs: &[PathBuf], claude_home: &Path) {
+        self.live = crate::live::read_live_sessions(config_dirs);
+        self.last_live_refresh = Some(Instant::now());
+        // Pickers and confirmations hold list positions, so only grow the list
+        // while plainly browsing it.
+        if self.mode == Mode::Browsing && !self.viewing_archived {
+            self.add_new_live_sessions(claude_home);
+        }
+    }
+
+    /// Add running sessions that started after the list was loaded. Only their
+    /// own transcripts are read.
+    fn add_new_live_sessions(&mut self, claude_home: &Path) {
+        let known: HashSet<&str> = self.sessions.iter().map(|s| s.id.as_str()).collect();
+        let new: Vec<Session> = self
+            .live
+            .keys()
+            .filter(|id| !known.contains(id.as_str()))
+            .filter_map(|id| crate::discovery::find_session(claude_home, id))
+            .collect();
+        if new.is_empty() {
+            return;
+        }
+        let selected = self.selected_record();
+        let index = search::build_session_index(claude_home, &new);
+        Arc::make_mut(&mut self.session_index).extend(index);
+        self.sessions.extend(new);
+        self.filtered_indices = filter_sessions(&self.sessions, &self.filter_query);
+        self.rebuild_display_entries();
+        self.reselect(selected);
+    }
+
+    /// What the cursor is on, independent of list positions.
+    fn selected_record(&self) -> Option<SelectedRecord> {
+        if !self.grouped_view {
+            let entry = self.display_entries.get(self.selected)?;
+            return Some(SelectedRecord::Session(self.display_session(entry).clone()));
+        }
+        Some(match self.selected_tree_row()? {
+            TreeRow::Project(group) => {
+                SelectedRecord::Project(self.project_groups.get(*group)?.path.clone())
+            }
+            TreeRow::Session { display_idx, .. } => SelectedRecord::Session(
+                self.display_session(self.display_entries.get(*display_idx)?)
+                    .clone(),
+            ),
+        })
+    }
+
+    fn reselect(&mut self, record: Option<SelectedRecord>) {
+        let is_selected = |display_idx: usize| {
+            matches!(&record, Some(SelectedRecord::Session(session))
+                if same_session_record(self.display_session(&self.display_entries[display_idx]), session))
+        };
+        let position = if self.grouped_view {
+            self.tree_rows.iter().position(|row| match row {
+                TreeRow::Session { display_idx, .. } => is_selected(*display_idx),
+                TreeRow::Project(group) => matches!(&record, Some(SelectedRecord::Project(path))
+                    if &self.project_groups[*group].path == path),
+            })
+        } else {
+            (0..self.display_entries.len()).find(|&i| is_selected(i))
+        };
+        if let Some(position) = position {
+            self.selected = position;
+        }
+    }
+
+    /// Live state of a session, or `None` when it is closed or its agent does
+    /// not report one.
+    pub fn live_session(&self, session: &Session) -> Option<&crate::live::LiveSession> {
+        (session.agent == crate::session::Agent::Claude)
+            .then(|| self.live.get(&session.id))
+            .flatten()
+    }
+
     /// Refresh external profile changes and clear expired status messages.
     pub fn tick_status(&mut self) {
         if self.last_profile_refresh.elapsed() >= Duration::from_millis(500) {
             self.refresh_session_profiles();
+        }
+        if self
+            .last_live_refresh
+            .map_or(true, |at| at.elapsed() >= LIVE_REFRESH)
+        {
+            self.refresh_live();
         }
         if let Some((_, when)) = &self.status_message {
             if when.elapsed() > Duration::from_secs(3) {
@@ -1756,6 +1853,14 @@ impl App {
             }
         }
     }
+}
+
+/// How often running sessions are reread.
+const LIVE_REFRESH: Duration = Duration::from_secs(2);
+
+enum SelectedRecord {
+    Project(String),
+    Session(Session),
 }
 
 /// Provider each Codex session was recorded with, read from rollout headers.
@@ -1966,6 +2071,77 @@ mod title_conflict_tests {
             Theme::dark(),
             true,
         )
+    }
+
+    fn write_transcript(home: &Path, id: &str, text: &str) {
+        let dir = home.join("projects/-tmp-live-project");
+        std::fs::create_dir_all(&dir).unwrap();
+        let line = serde_json::json!({
+            "type": "user", "sessionId": id, "cwd": "/tmp/live-project",
+            "timestamp": "2026-01-02T03:04:05.000Z",
+            "message": {"role": "user", "content": text},
+        });
+        std::fs::write(dir.join(format!("{id}.jsonl")), format!("{line}\n")).unwrap();
+    }
+
+    fn write_live(config: &Path, id: &str, status: &str) {
+        std::fs::create_dir_all(config.join("sessions")).unwrap();
+        let record = serde_json::json!({
+            "pid": std::process::id(), "sessionId": id, "status": status,
+        });
+        std::fs::write(
+            config.join("sessions").join(format!("{id}.json")),
+            record.to_string(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn sessions_opened_later_join_the_list_without_moving_the_cursor() {
+        let home = tempfile::tempdir().unwrap();
+        let config = home.path().join(".claude-demo");
+        write_transcript(home.path(), "new-session", "A new session");
+        write_live(&config, "known", "waiting");
+        write_live(&config, "new-session", "busy");
+        // Open, but nothing was said yet, so there is no transcript.
+        write_live(&config, "empty", "idle");
+
+        for grouped in [false, true] {
+            let mut app = app_with(vec![
+                session("known", Agent::Claude, Some("Known")),
+                session("codex", Agent::Codex, Some("Codex")),
+            ]);
+            app.grouped_view = grouped;
+            for group in 0..app.project_groups.len() {
+                app.toggle_project(group);
+            }
+            app.selected = 1;
+            let id_at_cursor = |app: &App| match app.selected_record() {
+                Some(SelectedRecord::Session(s)) => s.id,
+                Some(SelectedRecord::Project(path)) => path,
+                None => panic!("nothing selected"),
+            };
+            let before = id_at_cursor(&app);
+
+            // Not while another view holds list positions.
+            app.mode = Mode::ConfirmArchive;
+            app.refresh_live_from(std::slice::from_ref(&config), home.path());
+            assert_eq!(app.sessions.len(), 2);
+
+            app.mode = Mode::Browsing;
+            app.refresh_live_from(std::slice::from_ref(&config), home.path());
+            app.refresh_live_from(std::slice::from_ref(&config), home.path());
+            assert_eq!(app.sessions.len(), 3, "added once");
+            assert_eq!(app.sessions[2].first_message, "A new session");
+            assert_eq!(id_at_cursor(&app), before);
+            let status = |id: &str| {
+                let s = app.sessions.iter().find(|s| s.id == id).unwrap();
+                app.live_session(s).map(|l| l.status)
+            };
+            assert_eq!(status("known"), Some(crate::live::LiveStatus::Waiting));
+            assert_eq!(status("new-session"), Some(crate::live::LiveStatus::Working));
+            assert_eq!(status("codex"), None);
+        }
     }
 
     #[test]

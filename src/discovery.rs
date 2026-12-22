@@ -29,6 +29,17 @@ pub fn discover_sessions(claude_home: &Path) -> Vec<Session> {
     discover_sessions_in(claude_home, "projects")
 }
 
+/// Load one live session by ID without scanning the other transcripts.
+pub fn find_session(claude_home: &Path, id: &str) -> Option<Session> {
+    let file_name = format!("{id}.jsonl");
+    fs::read_dir(claude_home.join("projects"))
+        .ok()?
+        .flatten()
+        .map(|project| project.path().join(&file_name))
+        .find(|path| path.is_file())
+        .and_then(|path| parse_session_file(&path))
+}
+
 /// Discover archived sessions under `claude_home/projects-archive/`, the
 /// directory [`archive`](crate::tui) moves sessions into. Empty when nothing has
 /// been archived.

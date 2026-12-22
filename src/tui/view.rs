@@ -6,6 +6,7 @@ use ratatui::widgets::{
     Block, Borders, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState,
 };
 
+use crate::live::{LiveSession, LiveStatus};
 use crate::session::{Agent, ConversationMessage, MessageRole};
 
 use super::table;
@@ -32,6 +33,42 @@ fn profile_badge(session: &crate::session::Session, profile: Option<&str>) -> (S
         Some("personal") => (" [personal]".to_string(), Color::Yellow),
         Some(other) => (format!(" [{other}]"), Color::Cyan),
         None => (String::new(), Color::Reset),
+    }
+}
+
+/// Live status shown after the profile, empty for closed sessions.
+fn live_badge(live: Option<&LiveSession>) -> (String, Color) {
+    match live {
+        Some(live) => (
+            format!(" \u{25CF} {}", live.label()),
+            live_color(live.status),
+        ),
+        None => (String::new(), Color::Reset),
+    }
+}
+
+fn live_color(status: LiveStatus) -> Color {
+    match status {
+        LiveStatus::Working => Color::Green,
+        LiveStatus::Waiting => Color::Yellow,
+        LiveStatus::Idle => Color::Cyan,
+        LiveStatus::Unknown => Color::Gray,
+    }
+}
+
+/// Number of open sessions in the whole list, for the title.
+fn live_summary(app: &App) -> String {
+    let open = |status: Option<LiveStatus>| {
+        app.sessions
+            .iter()
+            .filter_map(|s| app.live_session(s))
+            .filter(|l| status.map_or(true, |status| l.status == status))
+            .count()
+    };
+    match (open(None), open(Some(LiveStatus::Waiting))) {
+        (0, _) => String::new(),
+        (open, 0) => format!("\u{2500} {open} open "),
+        (open, waiting) => format!("\u{2500} {open} open, {waiting} waiting "),
     }
 }
 
@@ -113,7 +150,8 @@ fn render_flat_session_list(frame: &mut Frame, app: &App, area: Rect) {
         let (agent_tag, agent_color) = agent_badge(session.agent);
         let agent_tag_len = agent_tag.chars().count();
         let (prof_tag, prof_color) = profile_badge(session, app.effective_session_profile(session));
-        let prof_len = prof_tag.chars().count();
+        let (live_tag, live_fg) = live_badge(app.live_session(session));
+        let prof_len = prof_tag.chars().count() + live_tag.chars().count();
 
         let label = app.session_display_label(session);
         let max_msg_len =
@@ -140,6 +178,9 @@ fn render_flat_session_list(frame: &mut Frame, app: &App, area: Rect) {
         if !prof_tag.is_empty() {
             spans.push(Span::styled(prof_tag, Style::default().fg(prof_color)));
         }
+        if !live_tag.is_empty() {
+            spans.push(Span::styled(live_tag, Style::default().fg(live_fg)));
+        }
         spans.push(Span::raw(padding));
         spans.push(Span::styled(right, dim));
 
@@ -158,14 +199,15 @@ fn render_flat_session_list(frame: &mut Frame, app: &App, area: Rect) {
         .borders(Borders::ALL)
         .border_style(border_style)
         .title(format!(
-            " Agent Session{} ({}/{}) ",
+            " Agent Session{} ({}/{}) {}",
             if app.viewing_archived {
                 " [ARCHIVED]"
             } else {
                 ""
             },
             app.display_entries.len(),
-            app.sessions.len()
+            app.sessions.len(),
+            live_summary(app),
         ))
         .title_style(Style::default().fg(app.theme.cursor_color).bold());
 
@@ -219,7 +261,26 @@ fn render_grouped_session_list(frame: &mut Frame, app: &App, area: Rect) {
                 };
                 let count = group.session_indices.len();
                 let label = format!("{} {} ({})", icon, group.name, count);
-                let label_len = label.chars().count();
+                // A closed group must still show that something inside needs an
+                // answer or is running.
+                let mut live_spans = Vec::new();
+                for status in [LiveStatus::Waiting, LiveStatus::Working] {
+                    let n = group
+                        .session_indices
+                        .iter()
+                        .filter_map(|&i| app.display_entries.get(i))
+                        .filter_map(|e| app.live_session(app.display_session(e)))
+                        .filter(|l| l.status == status)
+                        .count();
+                    if n > 0 {
+                        live_spans.push(Span::styled(
+                            format!("  \u{25CF} {n} {}", status.label()),
+                            Style::default().fg(live_color(status)),
+                        ));
+                    }
+                }
+                let label_len = label.chars().count()
+                    + live_spans.iter().map(|s| s.content.chars().count()).sum::<usize>();
                 let pad = width.saturating_sub(label_len + 1);
                 let padding = " ".repeat(pad);
 
@@ -229,11 +290,13 @@ fn render_grouped_session_list(frame: &mut Frame, app: &App, area: Rect) {
                     Style::default().fg(app.theme.heading).bold()
                 };
 
-                let line = Line::from(vec![
+                let mut spans = vec![
                     Span::styled(" ", Style::default()),
                     Span::styled(label, style),
-                    Span::raw(padding),
-                ]);
+                ];
+                spans.extend(live_spans);
+                spans.push(Span::raw(padding));
+                let line = Line::from(spans);
 
                 if is_selected {
                     lines.push(line.patch_style(Style::default().bg(app.theme.selected_bg)));
@@ -262,7 +325,8 @@ fn render_grouped_session_list(frame: &mut Frame, app: &App, area: Rect) {
                 let agent_tag_len = agent_tag.chars().count();
                 let (prof_tag, prof_color) =
                     profile_badge(session, app.effective_session_profile(session));
-                let prof_len = prof_tag.chars().count();
+                let (live_tag, live_fg) = live_badge(app.live_session(session));
+                let prof_len = prof_tag.chars().count() + live_tag.chars().count();
 
                 let label = app.session_display_label(session);
                 let max_msg_len = width.saturating_sub(
@@ -292,6 +356,9 @@ fn render_grouped_session_list(frame: &mut Frame, app: &App, area: Rect) {
                 if !prof_tag.is_empty() {
                     spans.push(Span::styled(prof_tag, Style::default().fg(prof_color)));
                 }
+                if !live_tag.is_empty() {
+                    spans.push(Span::styled(live_tag, Style::default().fg(live_fg)));
+                }
                 spans.push(Span::raw(padding));
                 spans.push(Span::styled(right, dim));
 
@@ -317,7 +384,7 @@ fn render_grouped_session_list(frame: &mut Frame, app: &App, area: Rect) {
         .borders(Borders::ALL)
         .border_style(border_style)
         .title(format!(
-            " Agent Session{} ({}/{}) \u{2500} {} projects ",
+            " Agent Session{} ({}/{}) \u{2500} {} projects {}",
             if app.viewing_archived {
                 " [ARCHIVED]"
             } else {
@@ -326,6 +393,7 @@ fn render_grouped_session_list(frame: &mut Frame, app: &App, area: Rect) {
             session_count,
             app.sessions.len(),
             app.project_groups.len(),
+            live_summary(app),
         ))
         .title_style(Style::default().fg(app.theme.cursor_color).bold());
 
@@ -815,6 +883,17 @@ fn render_conversation(frame: &mut Frame, app: &mut App, area: Rect) {
 fn render_conversation_status(frame: &mut Frame, app: &App, area: Rect) {
     let content = if app.mode == Mode::TitleEdit {
         render_title_edit_bar(app)
+    } else if app.resume_confirmed && app.mode == Mode::Conversation {
+        Line::from(vec![
+            Span::styled(
+                " Already open in another terminal. ",
+                Style::default().fg(Color::Black).bg(Color::Yellow).bold(),
+            ),
+            Span::styled(
+                " Enter resume anyway  any other key cancel",
+                Style::default().fg(app.theme.text_dim),
+            ),
+        ])
     } else if let Some(conv) = &app.conversation {
         let dim = Style::default().fg(app.theme.text_dim);
         let label_style = Style::default()
@@ -1759,6 +1838,74 @@ fn format_project_label(session: &crate::session::Session) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn list_shows_live_status_at_every_width() {
+        let make = |id: &str, agent: Agent, title: &str| crate::session::Session {
+            id: id.into(),
+            project_path: "/tmp/demo".into(),
+            project_name: "demo".into(),
+            git_branch: None,
+            timestamp: Utc::now(),
+            first_message: title.into(),
+            cwd: "/tmp/demo".into(),
+            project_exists: true,
+            custom_title: None,
+            agent,
+            source_path: None,
+        };
+        let sessions = vec![
+            make("w", Agent::Claude, "Needs an answer"),
+            make("b", Agent::Claude, "Running"),
+            make("c", Agent::Claude, "Closed one"),
+            make("x", Agent::Codex, "Codex one"),
+        ];
+        let mut app = App::new(
+            sessions,
+            std::collections::HashMap::new(),
+            crate::theme::Theme::dark(),
+            true,
+        );
+        // Codex sessions never show a status, even if an ID were to match.
+        for (id, status) in [
+            ("w", LiveStatus::Waiting),
+            ("b", LiveStatus::Working),
+            ("x", LiveStatus::Working),
+        ] {
+            app.live
+                .insert(id.into(), LiveSession { status, since_ms: 0 });
+        }
+        let screen = |app: &mut App, width: u16| {
+            let backend = ratatui::backend::TestBackend::new(width, 10);
+            let mut terminal = Terminal::new(backend).unwrap();
+            terminal.draw(|f| render(f, app)).unwrap();
+            terminal.backend().to_string()
+        };
+        let line = |screen: &str, text: &str| {
+            screen
+                .lines()
+                .find(|l| l.contains(text))
+                .unwrap_or_else(|| panic!("{text} not in\n{screen}"))
+                .to_string()
+        };
+
+        let closed = screen(&mut app, 120);
+        assert!(line(&closed, "demo (4)").contains("\u{25CF} 1 waiting  \u{25CF} 1 working"));
+        assert!(closed.contains("2 open, 1 waiting"));
+
+        app.toggle_project(0);
+        for grouped in [true, false] {
+            app.grouped_view = grouped;
+            let open = screen(&mut app, 120);
+            assert!(line(&open, "Needs an answer").contains("\u{25CF} waiting"));
+            assert!(line(&open, "Running").contains("\u{25CF} working"));
+            assert!(!line(&open, "Closed one").contains('\u{25CF}'));
+            assert!(!line(&open, "Codex one").contains('\u{25CF}'));
+            for width in [1, 10, 30, 60] {
+                screen(&mut app, width);
+            }
+        }
+    }
 
     /// Highlighting must stay on UTF-8 char boundaries: multi-byte input such as
     /// Turkish text used to panic when a byte-space cut landed inside a char.

@@ -279,6 +279,10 @@ fn handle_browse(app: &mut App, key: KeyEvent) -> Action {
 }
 
 fn handle_conversation(app: &mut App, key: KeyEvent) -> Action {
+    if app.resume_confirmed && key.code != KeyCode::Enter {
+        app.resume_confirmed = false;
+        return Action::Continue;
+    }
     match key.code {
         KeyCode::Esc => {
             // First Esc: clear highlights if any are active
@@ -398,6 +402,19 @@ fn handle_conversation(app: &mut App, key: KeyEvent) -> Action {
         }
         KeyCode::Enter => {
             app.refresh_session_profiles();
+            // Resuming a session that already runs elsewhere would put two
+            // processes on one transcript, so ask for a second Enter.
+            if !app.resume_confirmed {
+                app.refresh_live();
+                let open = app
+                    .conversation
+                    .as_ref()
+                    .is_some_and(|conv| app.live_session(&conv.session).is_some());
+                if open {
+                    app.resume_confirmed = true;
+                    return Action::Continue;
+                }
+            }
             if let Some(conv) = &app.conversation {
                 // Codex sessions resolve to a profile compatible with the
                 // provider they were recorded with; Claude uses its tag.

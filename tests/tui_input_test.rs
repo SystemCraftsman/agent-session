@@ -784,3 +784,44 @@ fn remote_control_is_added_only_for_configured_claude_profiles() {
         None => std::env::remove_var("CLAUDE_HOME"),
     }
 }
+
+#[test]
+#[serial]
+fn resuming_an_open_session_needs_a_second_enter() {
+    let config = tempfile::tempdir().unwrap();
+    let previous = std::env::var_os("CLAUDE_CONFIG_DIR");
+    std::env::set_var("CLAUDE_CONFIG_DIR", config.path());
+    let mut app = make_app(false);
+    let idx = app
+        .display_entries
+        .iter()
+        .position(|entry| app.display_session(entry).agent == Agent::Claude)
+        .unwrap();
+    let id = app.display_session(&app.display_entries[idx]).id.clone();
+    let enter = |app: &mut App| handle_input(app, key(KeyCode::Enter));
+
+    app.enter_conversation(idx);
+    assert!(
+        matches!(enter(&mut app), Action::CopyCommand { .. }),
+        "a closed session resumes at once"
+    );
+
+    fs::create_dir(config.path().join("sessions")).unwrap();
+    fs::write(
+        config.path().join("sessions/1.json"),
+        format!(r#"{{"pid":{},"sessionId":"{id}","status":"idle"}}"#, std::process::id()),
+    )
+    .unwrap();
+    assert!(matches!(enter(&mut app), Action::Continue));
+    assert!(app.resume_confirmed);
+    // Another key cancels, so the next Enter warns again.
+    handle_input(&mut app, key(KeyCode::Down));
+    assert!(!app.resume_confirmed);
+    assert!(matches!(enter(&mut app), Action::Continue));
+    assert!(matches!(enter(&mut app), Action::CopyCommand { .. }));
+
+    match previous {
+        Some(value) => std::env::set_var("CLAUDE_CONFIG_DIR", value),
+        None => std::env::remove_var("CLAUDE_CONFIG_DIR"),
+    }
+}

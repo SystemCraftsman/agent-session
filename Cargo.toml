@@ -21,6 +21,7 @@ serde_json = "1.0"
 chrono = { version = "0.4", features = ["serde"] }
 chrono-humanize = "0.2"
 dirs = "6.0"
+libc = "0.2"
 regex = "1"
 syntect = "5.3"
 syntect-tui = "3.0"
