@@ -70,6 +70,8 @@ With a chat or `paths` configured, cards carry a badge with the profile of their
 
 Labels tell what a session is about, whichever profile runs it, and stay when you move work to another account. Name them with their colors in `labels`, then give one to a session with `Ctrl-l` in the list. It shows in the list and on the card of the session. Cards can also bring labels of their own, which the list shows too. A label given in the list counts more than those on the card and is saved in `~/.claude/agent-session-labels.json`. The board file itself is never changed.
 
+A column that has more cards than fit says at its bottom how many, with their labels.
+
 On the board, hold Ctrl and press `l`, then `p`, to move all work of a label to another profile, for instance when an account reaches its limit. Choose the label and the profile, and confirm. Sessions that are open but idle are closed and continue under the new profile when you open them again. Sessions that are busy or open in another terminal stay as they are, and so do Codex sessions. Repeat it later for those, or change a single session with `Ctrl-p` in the list. The history of a moved session goes to the new account.
 
 Point to the file in `~/.config/agent-session/config.json`:

@@ -27,11 +27,17 @@ fn profile_badge(session: &crate::session::Session, profile: Option<&str>) -> (S
     if !matches!(session.agent, Agent::Claude | Agent::Codex) {
         return (String::new(), Color::Reset);
     }
+    profile.map_or((String::new(), Color::Reset), |name| {
+        (format!(" [{name}]"), profile_color(name))
+    })
+}
+
+/// The same in the list and on the board.
+pub(super) fn profile_color(profile: &str) -> Color {
     match profile {
-        Some("work") => (" [work]".to_string(), Color::Green),
-        Some("personal") => (" [personal]".to_string(), Color::Yellow),
-        Some(other) => (format!(" [{other}]"), Color::Cyan),
-        None => (String::new(), Color::Reset),
+        "work" => Color::Green,
+        "personal" => Color::Yellow,
+        _ => Color::Cyan,
     }
 }
 
