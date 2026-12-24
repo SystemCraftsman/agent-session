@@ -15,7 +15,7 @@ use ratatui::widgets::{Block, BorderType, Clear, List, ListItem, ListState};
 
 use super::launch::NewSessionLaunch;
 use super::panes::PaneRequest;
-use super::view::live_color;
+use super::view::{live_color, profile_color};
 use super::{App, Mode};
 use crate::discovery::get_claude_home;
 use crate::last_message::{LastMessage, Tail};
@@ -110,6 +110,8 @@ pub struct Board {
     picks: Pick,
     /// `Ctrl-l` was pressed, which only means something together with `p`.
     after_label_key: bool,
+    /// Profile and IDs of the sessions moved last, to show them there too.
+    moved: Option<(String, Vec<String>)>,
     /// Transcripts being followed, by session ID.
     tails: HashMap<String, Tail>,
 }
@@ -209,6 +211,7 @@ impl Board {
             picker: None,
             picks: Pick::BoardProfile,
             after_label_key: false,
+            moved: None,
             tails: HashMap::new(),
         }
     }
@@ -346,6 +349,28 @@ impl Board {
         if let Some((col, row)) = found {
             self.col = col;
             self.rows[col].select(Some(row));
+        }
+    }
+
+    /// Scroll every column to its first card of these sessions, and go to the
+    /// first of them.
+    fn show_sessions(&mut self, ids: &[String]) {
+        let wanted = |card: &Card| {
+            let id = card.session_id();
+            id.is_some_and(|id| ids.iter().any(|known| known.starts_with(id)))
+        };
+        let found: Vec<Option<usize>> =
+            self.visible().map(|c| c.cards.iter().position(wanted)).collect();
+        let Some(col) = found.iter().position(Option::is_some) else {
+            return;
+        };
+        self.col = col;
+        self.clamp();
+        for (state, row) in self.rows.iter_mut().zip(found) {
+            if let Some(row) = row {
+                state.select(Some(row));
+                *state.offset_mut() = row;
+            }
         }
     }
 
@@ -590,6 +615,12 @@ impl App {
         };
         self.set_status(format!("#{label}: {} moved to {profile}{left}", plan.ready.len()));
         self.refresh_board();
+        // Among the cards of another profile, they may be further down now.
+        if let Some(board) = &mut self.board {
+            let ids: Vec<String> = plan.ready.into_iter().map(|s| s.id).collect();
+            board.show_sessions(&ids);
+            board.moved = Some((profile.to_string(), ids));
+        }
     }
 
     fn picker_key(&mut self, code: KeyCode) {
@@ -621,6 +652,10 @@ impl App {
                 self.refresh_board();
                 if let Some(board) = &mut self.board {
                     board.scroll_to_top();
+                    let moved = board.moved.take_if(|(to, _)| *to == self.board_profile);
+                    if let Some((_, ids)) = moved {
+                        board.show_sessions(&ids);
+                    }
                 }
                 if self.board.as_ref().is_some_and(|b| b.config.chat.is_some()) {
                     self.open_board_chat(true);
@@ -1092,6 +1127,7 @@ fn render_columns(frame: &mut Frame, app: &App, board: &mut Board, area: Rect) {
                     .bold(),
             );
         let id = board.selected().filter(|_| focused).and_then(Card::session_id);
+        let id_width = id.map(str::len);
         let block = match id {
             Some(id) => block.title_bottom(Line::from(format!(" {id} ").dim()).right_aligned()),
             None => block,
@@ -1107,9 +1143,9 @@ fn render_columns(frame: &mut Frame, app: &App, board: &mut Board, area: Rect) {
                 let labels = card
                     .labels
                     .iter()
-                    .map(|label| (format!("#{label}"), Some(board.config.label_color(label))));
-                let profile = owner.map(|name| (name.to_string(), None));
-                let badges: Vec<_> = labels.chain(profile).collect();
+                    .map(|label| (format!("#{label}"), board.config.label_color(label)));
+                let profile = owner.map(|name| (format!("[{name}]"), profile_color(name)));
+                let badges: Vec<_> = profile.into_iter().chain(labels).collect();
                 let current = app.is_current(card);
                 let lines = card_lines(card, &app.card_state(card), &badges, current, width);
                 let message = board.message(card).map(|m| message_excerpt(m, width));
@@ -1122,12 +1158,71 @@ fn render_columns(frame: &mut Frame, app: &App, board: &mut Board, area: Rect) {
                 ListItem::new(lines)
             })
             .collect();
+        let heights: Vec<usize> = items.iter().map(ListItem::height).collect();
+        // No empty space at the end while there are cards above.
+        let mut end = 0;
+        let last_page = heights.iter().rev().take_while(|h| {
+            end += **h;
+            end <= height
+        });
+        let last_page = heights.len() - last_page.count();
+        let offset = board.rows[i].offset_mut();
+        *offset = last_page.min(*offset);
         let list = List::new(items)
             .block(block)
             .highlight_symbol(if focused { "\u{258C} " } else { "  " })
             .repeat_highlight_symbol(true);
         frame.render_stateful_widget(list, area, &mut board.rows[i]);
+
+        let above = board.rows[i].offset().min(heights.len());
+        let mut left = height;
+        let fits = |h: &&usize| {
+            let fits = **h <= left;
+            left = left.saturating_sub(**h);
+            fits
+        };
+        let shown = heights[above..].iter().take_while(fits).count();
+        let hint = hidden_cards(&column.cards, above, shown, &board.config);
+        // The ID of the selected card has the other end of the border.
+        let taken = id_width.map_or(0, |width| width + 2);
+        let room = area.width.saturating_sub(2 + taken as u16);
+        if hint.width() > 0 && area.height > 1 {
+            let hint_area = Rect {
+                x: area.x + 1,
+                y: area.bottom() - 1,
+                width: room.min(hint.width() as u16),
+                height: 1,
+            };
+            frame.render_widget(hint, hint_area);
+        }
     }
+}
+
+/// How many cards a column has above and below those on the screen, and their
+/// labels.
+fn hidden_cards(
+    cards: &[Card],
+    above: usize,
+    shown: usize,
+    config: &BoardConfig,
+) -> Line<'static> {
+    let below = cards.len().saturating_sub(above + shown);
+    let mut hint: Vec<Span> = Vec::new();
+    for (arrow, count) in [('\u{2191}', above), ('\u{2193}', below)] {
+        if count > 0 {
+            let more = if above > 0 && below > 0 { "" } else { "more " };
+            hint.push(format!(" {arrow} {count} {more}").fg(Color::Yellow).bold());
+        }
+    }
+    let mut labels: BTreeMap<&str, usize> = BTreeMap::new();
+    let hidden = cards.iter().take(above).chain(cards.iter().skip(above + shown));
+    for label in hidden.flat_map(|card| &card.labels) {
+        *labels.entry(label).or_default() += 1;
+    }
+    for (label, count) in labels {
+        hint.push(format!(" #{label} {count} ").fg(config.label_color(label)));
+    }
+    Line::from(hint)
 }
 
 /// Who wrote a message and how long ago.
@@ -1153,19 +1248,11 @@ fn message_excerpt(message: &LastMessage, width: usize) -> Vec<Line<'static>> {
         .collect()
 }
 
-/// A text color that can be read on this background.
-fn text_on(color: Color) -> Color {
-    match color {
-        Color::Red | Color::Blue | Color::Magenta | Color::DarkGray | Color::Black => Color::White,
-        _ => Color::Black,
-    }
-}
-
-/// Cards of other profiles are dimmed, with only their status in color.
+/// Cards of other profiles are dimmed, except for their status and badges.
 fn card_lines(
     card: &Card,
     state: &CardState,
-    badges: &[(String, Option<Color>)],
+    badges: &[(String, Color)],
     current: bool,
     width: usize,
 ) -> Vec<Line<'static>> {
@@ -1182,16 +1269,7 @@ fn card_lines(
         .collect();
     let mut below = Vec::new();
     for (name, color) in badges {
-        // Dimmed cards keep the color of their labels, without the block.
-        let style = match (current, *color) {
-            (true, color) => {
-                let color = color.unwrap_or(Color::Cyan);
-                Style::new().fg(text_on(color)).bg(color)
-            }
-            (false, Some(color)) => Style::new().fg(color),
-            (false, None) => Style::new().fg(Color::Black).bg(Color::DarkGray),
-        };
-        let badge = Span::styled(format!(" {name} "), style);
+        let badge = Span::styled(name.clone(), Style::new().fg(*color));
         // Next to the title, or below it where there is no room.
         match lines.last_mut() {
             Some(line) if below.is_empty() && line.width() + 1 + badge.width() <= width => {
@@ -1449,8 +1527,8 @@ mod tests {
             let mut terminal = Terminal::new(TestBackend::new(170, 40)).unwrap();
             terminal.draw(|f| crate::tui::view::render(f, app)).unwrap();
             let shown = terminal.backend().to_string();
-            assert!(shown.contains("First  home ") && shown.contains("Second  office "));
-            assert!(shown.contains("Stray  office "));
+            assert!(shown.contains("First [home]") && shown.contains("Second [office]"));
+            assert!(shown.contains("Stray [office]"));
             let buffer = terminal.backend().buffer();
             let at = |x: u16, y: u16| &buffer[(x, y)];
             let mut found = Vec::new();
@@ -1501,18 +1579,17 @@ mod tests {
             owner: None,
             ..parse_card("**A rather long title** [aaaaaaaa]: note")
         };
-        let lines = |width| card_lines(&card, &CardState::closed("closed"), &[("home".into(), None)], true, width);
-        assert_eq!(lines(40)[0].to_string(), "A rather long title  home ");
-        assert_eq!(lines(22)[1].to_string(), " home ");
+        let lines = |width| card_lines(&card, &CardState::closed("closed"), &[("[home]".into(), Color::Cyan)], true, width);
+        assert_eq!(lines(40)[0].to_string(), "A rather long title [home]");
+        assert_eq!(lines(22)[1].to_string(), "[home]");
 
-        // Labels have a color, which shows on dimmed cards too.
-        let style = |color, current| {
-            let badge = [("#acme".to_string(), color)];
-            card_lines(&card, &CardState::closed("closed"), &badge, current, 40)[0].spans[2].style
-        };
-        assert_eq!(style(None, true).bg, Some(Color::Cyan));
-        assert_eq!(style(Some(Color::Red), true).bg, Some(Color::Red));
-        assert_eq!(style(Some(Color::Red), false).fg, Some(Color::Red));
+        // Badges are colored text, on dimmed cards too.
+        for current in [true, false] {
+            let badge = [("#acme".to_string(), Color::Red)];
+            let lines = card_lines(&card, &CardState::closed("closed"), &badge, current, 40);
+            let style = lines[0].spans[2].style;
+            assert_eq!((style.fg, style.bg), (Some(Color::Red), None));
+        }
     }
 
     #[test]
@@ -1577,6 +1654,55 @@ mod tests {
     }
 
     #[test]
+    fn columns_tell_what_is_out_of_view() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app(dir.path());
+        app.labels = Default::default();
+        app.live.clear();
+        let mut source = "## Active\n".to_string();
+        for i in 0..8 {
+            let label = if i < 6 { "own" } else { "acme" };
+            source.push_str(&format!("- **Card {i}** [{i}aaaaaaa] #{label}: note\n"));
+            app.sessions.push(session(&full(&format!("{i}aaaaaaa")), "x"));
+            app.session_profiles.insert(full(&format!("{i}aaaaaaa")), "office".into());
+        }
+        fs::write(dir.path().join("board.md"), source).unwrap();
+        app.refresh_board();
+        // Room for three cards of four lines.
+        let shown = screen(&mut app, 90, 16);
+        assert!(shown.contains("Card 2") && !shown.contains("Card 3"), "{shown}");
+        assert!(shown.contains("\u{2193} 5 more  #acme 2  #own 3"), "{shown}");
+
+        // Moved cards come into view, wherever they are.
+        for i in 6..8 {
+            app.labels.given.insert(full(&format!("{i}aaaaaaa")), "acme".into());
+        }
+        app.move_label("acme", "home", dir.path());
+        let shown = screen(&mut app, 90, 16);
+        assert!(shown.contains("Card 6") && shown.contains("Card 7"), "{shown}");
+        assert!(shown.contains("\u{2191} 5 more  #own 5"), "{shown}");
+        assert_eq!(selected(&app).as_deref(), Some("Card 6"));
+        app.refresh_board();
+        assert!(screen(&mut app, 90, 16).contains("Card 7"), "a refresh does not scroll");
+        for (width, height) in [(1, 1), (8, 5), (12, 9), (30, 12)] {
+            screen(&mut app, width, height);
+        }
+        // So they do on the first visit to the profile they went to, where they
+        // may be the last ones.
+        for i in 0..6 {
+            app.session_profiles.insert(full(&format!("{i}aaaaaaa")), "home".into());
+        }
+        app.board.as_mut().unwrap().config.chat = None;
+        for (profile, card) in [("office", "Card 0"), ("home", "Card 6"), ("home", "Card 0")] {
+            app.open_picker(vec![profile.into()], 0, Pick::BoardProfile);
+            press(&mut app, KeyCode::Enter);
+            assert_eq!(selected(&app).as_deref(), Some(card), "{profile}");
+        }
+        // Nothing hidden, nothing said.
+        assert!(!screen(&mut app, 90, 60).contains(" more "));
+    }
+
+    #[test]
     fn cards_and_sessions_have_labels() {
         let card = parse_card("**Fix: it** [aaaaaaaa] #acme #büro-2: see [x]: y #z (12-22)");
         assert_eq!(card.labels, ["acme", "büro-2"]);
@@ -1634,7 +1760,7 @@ mod tests {
         let shown = screen(&mut app, 170, 40);
         assert!(shown.contains("Active 3") && shown.contains("Extra 1"), "{shown}");
         // The file tells whose cards these are when no session does.
-        assert!(shown.contains("Report  office ") && !shown.contains("Cannot read"));
+        assert!(shown.contains("Report [office]") && !shown.contains("Cannot read"));
 
         // The last good contents stay when a file disappears.
         fs::remove_file(&office).unwrap();
