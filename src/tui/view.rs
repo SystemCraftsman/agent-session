@@ -46,7 +46,7 @@ fn live_badge(live: Option<&LiveSession>) -> (String, Color) {
     }
 }
 
-fn live_color(status: LiveStatus) -> Color {
+pub(super) fn live_color(status: LiveStatus) -> Color {
     match status {
         LiveStatus::Working => Color::Green,
         LiveStatus::Waiting => Color::Yellow,
@@ -82,10 +82,10 @@ fn split_side(area: Rect) -> [Rect; 2] {
 }
 
 /// Render the active chat with its frame.
-fn render_chat(frame: &mut Frame, app: &mut App, area: Rect) {
+pub(super) fn render_chat(frame: &mut Frame, app: &mut App, area: Rect) {
     let focused = app.chat_focused();
     let live = app
-        .active_pane
+        .shown_pane()
         .and_then(|i| app.panes.get(i))
         .and_then(|pane| app.live_session(&pane.session))
         .cloned();
@@ -95,7 +95,7 @@ fn render_chat(frame: &mut Frame, app: &mut App, area: Rect) {
     } else {
         app.theme.text_dim
     };
-    let Some(pane) = app.active_pane_mut() else {
+    let Some(pane) = app.shown_pane_mut() else {
         return;
     };
     let mut block = Block::default()
@@ -134,8 +134,14 @@ fn render_chat_status(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_widget(bar, area);
 }
 
-/// One session in the narrow list: status, title and profile.
-fn compact_row(app: &App, session: &crate::session::Session, selected: bool, width: usize) -> Line<'static> {
+/// One session in the narrow list: status, title and profile. To leave room
+/// for titles, only Codex sessions name their agent.
+fn compact_row(
+    app: &App,
+    session: &crate::session::Session,
+    selected: bool,
+    width: usize,
+) -> Line<'static> {
     let live = app.live_session(session);
     let open_here = app.pane_of(session).is_some();
     let dot = match live {
@@ -188,6 +194,11 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     let side = (in_conversation || in_chat) && area.width >= MIN_SPLIT_WIDTH;
     app.list_area = Rect::ZERO;
     app.chat_area = Rect::ZERO;
+
+    if app.mode == Mode::Board {
+        super::board::render(frame, app);
+        return;
+    }
 
     if in_conversation {
         let area = if side {
@@ -1114,6 +1125,17 @@ fn render_conversation_status(frame: &mut Frame, app: &App, area: Rect) {
                 Span::raw(" "),
                 Span::styled("n/N next/prev  / search  Esc clear  Enter copy & exit", dim),
             ])
+        } else if conv.archived {
+            Line::from(vec![
+                Span::styled(
+                    " Archived ",
+                    Style::default().fg(Color::Black).bg(Color::Yellow).bold(),
+                ),
+                Span::styled(
+                    " Restore it to resume: Ctrl-r in the list, then Ctrl-u  / search  Esc back",
+                    dim,
+                ),
+            ])
         } else {
             let project_label = format_project_label(&conv.session);
             Line::from(vec![
@@ -1514,7 +1536,7 @@ fn render_title_edit_bar(app: &App) -> Line<'static> {
 fn render_status_bar(frame: &mut Frame, app: &App, area: Rect) {
     let dim = Style::default().fg(app.theme.text_dim);
     let content = match app.mode {
-        Mode::Conversation | Mode::ConversationSearch => Line::from(""),
+        Mode::Conversation | Mode::ConversationSearch | Mode::Board => Line::from(""),
         Mode::TitleEdit => render_title_edit_bar(app),
         Mode::MoveSelectProject => {
             let key_style = Style::default().fg(Color::White).bold();
@@ -1703,6 +1725,7 @@ fn render_status_bar(frame: &mut Frame, app: &App, area: Rect) {
                         Span::styled("^p ", dim),
                         Span::styled("profile", dim),
                         Span::raw("  "),
+                        Span::styled(if app.board_configured { "^b board  " } else { "" }, dim),
                         Span::styled("^w ", dim),
                         Span::styled("close", dim),
                         Span::raw("  "),
@@ -2030,6 +2053,8 @@ mod tests {
                     since_ms: 0,
                     background: false,
                     config_dir: "/tmp".into(),
+                    cwd: String::new(),
+                    name: None,
                 });
         }
         let screen = |app: &mut App, width: u16| {
@@ -2061,6 +2086,10 @@ mod tests {
             for width in [1, 10, 30, 60] {
                 screen(&mut app, width);
             }
+            // The narrow list next to a chat only marks Codex.
+            let narrow = screen(&mut app, 60);
+            assert!(line(&narrow, "Codex one").contains(" codex"), "{narrow}");
+            assert!(!narrow.contains("CLAUDE"));
         }
     }
 

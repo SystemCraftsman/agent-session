@@ -2,6 +2,7 @@ mod codex;
 mod convert;
 mod discovery;
 mod filter;
+mod last_message;
 mod live;
 mod profiles;
 mod router;

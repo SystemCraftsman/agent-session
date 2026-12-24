@@ -1,4 +1,5 @@
 pub mod input;
+mod board;
 mod launch;
 mod panes;
 pub mod syntax;
@@ -36,6 +37,7 @@ use panes::PaneRequest;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Mode {
     Browsing,
+    Board,
     Conversation,
     ConversationSearch,
     ConfirmArchive,
@@ -383,6 +385,10 @@ pub struct ConversationState {
     pub match_positions: Vec<usize>,
     pub current_match: usize,
     pub initial_search_terms: Vec<String>,
+    /// Archived sessions can be read, but not resumed or changed.
+    pub archived: bool,
+    /// Opened from the board, so closing it returns there.
+    pub from_board: bool,
 }
 
 /// Application state for the TUI.
@@ -456,8 +462,16 @@ pub struct App {
     /// Where the last frame put the list and the chat, for the mouse.
     pub list_area: Rect,
     pub chat_area: Rect,
+    pub board: Option<board::Board>,
+    /// Profile of the board's chat. Empty for the shell's default.
+    pub board_profile: String,
+    /// Whether to mention the board among the keys.
+    pub board_configured: bool,
     /// Sessions started here whose transcript does not exist yet.
     awaiting: HashSet<String>,
+    /// Running sessions whose profile was looked at, so that a tag the user
+    /// clears stays cleared.
+    profiled: HashSet<String>,
     pending_count: usize,
     /// Warning shown last, which the same request may confirm.
     confirming: Option<(String, Instant)>,
@@ -545,7 +559,11 @@ impl App {
             open_in_terminal: false,
             list_area: Rect::ZERO,
             chat_area: Rect::ZERO,
+            board: None,
+            board_profile: String::new(),
+            board_configured: false,
             awaiting: HashSet::new(),
+            profiled: HashSet::new(),
             pending_count: 0,
             confirming: None,
             resume_confirmed: false,
@@ -709,6 +727,11 @@ impl App {
         }
         let entry = &self.display_entries[display_idx];
         let session = self.display_session(entry).clone();
+        let terms = crate::filter::parse_keywords(&self.filter_query);
+        self.open_conversation(session, terms);
+    }
+
+    fn open_conversation(&mut self, session: Session, initial_search_terms: Vec<String>) {
         let messages = match session.agent {
             crate::session::Agent::Codex => crate::codex::load_codex_conversation(&session),
             crate::session::Agent::Claude => {
@@ -716,8 +739,6 @@ impl App {
                 load_conversation(&claude_home, &session)
             }
         };
-
-        let initial_search_terms = crate::filter::parse_keywords(&self.filter_query);
 
         self.resume_confirmed = false;
         self.conversation = Some(ConversationState {
@@ -735,14 +756,20 @@ impl App {
             match_positions: Vec::new(),
             current_match: 0,
             initial_search_terms,
+            archived: self.viewing_archived,
+            from_board: false,
         });
         self.mode = Mode::Conversation;
     }
 
-    /// Leave conversation viewer and return to the list.
+    /// Leave conversation viewer and return to where it was opened.
     pub fn leave_conversation(&mut self) {
-        self.conversation = None;
-        self.mode = Mode::Browsing;
+        let from_board = self.conversation.take().is_some_and(|c| c.from_board);
+        self.mode = if from_board {
+            Mode::Board
+        } else {
+            Mode::Browsing
+        };
     }
 
     /// Archive a session by moving its JSONL file to a projects-archive/ directory.
@@ -1517,6 +1544,7 @@ impl App {
             .get(&session.id)
             .map(String::as_str)
             .or_else(|| self.starting_profile(session))
+            .or_else(|| self.live_session(session)?.profile())
             .or_else(|| self.default_profile_for_agent(session.agent));
         if session.agent != crate::session::Agent::Codex {
             return tagged;
@@ -1753,9 +1781,41 @@ impl App {
         self.last_live_refresh = Some(Instant::now());
         // Pickers and confirmations hold list positions, so only grow the list
         // while plainly browsing it.
-        if self.mode == Mode::Browsing && !self.viewing_archived {
+        if matches!(self.mode, Mode::Browsing | Mode::Board) && !self.viewing_archived {
             self.add_new_live_sessions(claude_home);
             self.load_awaited(claude_home);
+        }
+        if self.mode == Mode::Board {
+            self.refresh_board();
+        }
+    }
+
+    /// Save the profile of running sessions that have none, such as those
+    /// started in a plain terminal. Once closed, nothing else would tell it.
+    fn remember_profiles(&mut self, claude_home: &Path, listed: impl Fn() -> Vec<String>) {
+        let new: Vec<(String, Option<String>)> = self
+            .sessions
+            .iter()
+            .filter(|s| !self.profiled.contains(&s.id) && !self.awaiting.contains(&s.id))
+            .filter_map(|s| {
+                let profile = self.live_session(s)?.profile().map(str::to_string);
+                let untagged = !self.session_profiles.contains_key(&s.id);
+                Some((s.id.clone(), profile.filter(|_| untagged)))
+            })
+            .collect();
+        if new.is_empty() {
+            return;
+        }
+        // A profile that cannot be launched would only block resuming.
+        let listed = listed();
+        for (id, profile) in new {
+            if let Some(profile) = profile.filter(|p| listed.contains(p)) {
+                match crate::router::save_session_profile(claude_home, &id, &profile) {
+                    Ok(()) => self.session_profiles.insert(id.clone(), profile),
+                    Err(error) => return self.set_status(format!("Profile not saved: {error}")),
+                };
+            }
+            self.profiled.insert(id);
         }
     }
 
@@ -1780,6 +1840,8 @@ impl App {
             return;
         }
         let selected = self.selected_record();
+        self.codex_recorded_providers
+            .extend(recorded_codex_providers(&new));
         self.sessions.extend(new);
         self.relist(selected);
     }
@@ -1798,11 +1860,16 @@ impl App {
             }
             other => other,
         };
+        // A refresh may have listed the new record by itself already.
+        self.sessions
+            .retain(|s| same_session_record(s, old) || !same_session_record(s, &new));
         if let Some(listed) = self
             .sessions
             .iter_mut()
             .find(|s| same_session_record(s, old))
         {
+            self.codex_recorded_providers
+                .extend(recorded_codex_providers(std::slice::from_ref(&new)));
             *listed = new;
             self.relist(selected);
         }
@@ -1863,11 +1930,19 @@ impl App {
         if self.last_profile_refresh.elapsed() >= Duration::from_millis(500) {
             self.refresh_session_profiles();
         }
+        // The board is there to be watched.
+        let live_refresh = if self.mode == Mode::Board {
+            LIVE_REFRESH / 4
+        } else {
+            LIVE_REFRESH
+        };
         if self
             .last_live_refresh
-            .map_or(true, |at| at.elapsed() >= LIVE_REFRESH)
+            .map_or(true, |at| at.elapsed() >= live_refresh)
         {
             self.refresh_live();
+            let listed = crate::profiles::listed_claude_profiles;
+            self.remember_profiles(&get_claude_home(), listed);
         }
         if let Some((_, when)) = &self.status_message {
             if when.elapsed() > Duration::from_secs(3) {
@@ -1991,6 +2066,7 @@ pub fn run(
     let claude_home = get_claude_home();
     let session_index = search::build_session_index(&claude_home, &sessions);
     let mut app = App::new(sessions, session_index, theme, grouped_view);
+    app.board_configured = !matches!(crate::profiles::board_config(), Ok(None));
     let mut deferred_command: Option<(String, Option<String>)> = None;
     let mut launch_warning: Option<String> = None;
     let mut new_session_launch: Option<NewSessionLaunch> = None;
@@ -2004,7 +2080,7 @@ pub fn run(
         // Pickers hold list positions, so leave the list alone under them.
         if matches!(
             app.mode,
-            Mode::Browsing | Mode::Conversation | Mode::ConversationSearch
+            Mode::Browsing | Mode::Board | Mode::Conversation | Mode::ConversationSearch
         ) {
             app.tick_panes();
         }
@@ -2012,7 +2088,7 @@ pub fn run(
         forward_to_terminal(&app);
         // Name the terminal tab after the chat in it.
         let tab = app
-            .active_pane
+            .shown_pane()
             .and_then(|i| app.panes.get(i))
             .map(|pane| pane.title.clone());
         if tab != shown_tab {
@@ -2033,7 +2109,7 @@ pub fn run(
         // slower pace of the clock.
         stale |= last_draw.elapsed() >= IDLE_REDRAW
             || app
-                .active_pane_mut()
+                .shown_pane_mut()
                 .is_some_and(|pane| pane.term.take_dirty());
         // Work off bursts of events, such as mouse movement, before drawing.
         let burst = last_draw.elapsed() < Duration::from_millis(40) && event::poll(Duration::ZERO)?;
@@ -2048,7 +2124,7 @@ pub fn run(
             stale = false;
         }
 
-        let wait = if app.active_pane.is_some() {
+        let wait = if app.shown_pane().is_some() {
             Duration::from_millis(10)
         } else {
             IDLE_REDRAW
@@ -2321,6 +2397,52 @@ mod title_conflict_tests {
             assert_eq!(status("new-session"), Some(crate::live::LiveStatus::Working));
             assert_eq!(status("codex"), None);
         }
+    }
+
+    #[test]
+    fn running_sessions_leave_their_profile_behind() {
+        let home = tempfile::tempdir().unwrap();
+        let mut app = app_with(
+            ["plain", "tagged", "unlisted", "default", "silent", "closed"]
+                .map(|id| session(id, Agent::Claude, Some(id)))
+                .into(),
+        );
+        for (id, dir) in [
+            ("plain", ".claude-home"),
+            ("tagged", ".claude-home"),
+            ("unlisted", ".claude-guest"),
+            ("default", ".claude"),
+            ("silent", ".claude-home"),
+        ] {
+            let live = crate::live::LiveSession {
+                status: crate::live::LiveStatus::Idle,
+                since_ms: 0,
+                background: false,
+                config_dir: Path::new("/x").join(dir),
+                cwd: String::new(),
+                name: None,
+            };
+            app.live.insert(id.into(), live);
+        }
+        app.awaiting.insert("silent".into());
+        crate::router::save_session_profile(home.path(), "tagged", "office").unwrap();
+        app.refresh_session_profiles_from(home.path(), home.path());
+
+        let listed = || vec!["home".to_string(), "office".to_string()];
+        app.remember_profiles(home.path(), listed);
+        let saved = crate::router::load_session_profiles(home.path());
+        assert_eq!(saved.len(), 2, "{saved:?}");
+        assert_eq!((saved["plain"].as_str(), saved["tagged"].as_str()), ("home", "office"));
+
+        // A cleared tag is a choice too.
+        crate::router::save_session_profile(home.path(), "plain", "").unwrap();
+        app.refresh_session_profiles_from(home.path(), home.path());
+        app.remember_profiles(home.path(), listed);
+        assert!(!crate::router::load_session_profiles(home.path()).contains_key("plain"));
+        // Once it says something, the silent one counts too.
+        app.awaiting.clear();
+        app.remember_profiles(home.path(), listed);
+        assert_eq!(crate::router::load_session_profiles(home.path())["silent"], "home");
     }
 
     #[test]

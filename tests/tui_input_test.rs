@@ -857,3 +857,29 @@ fn native_fork_of_a_named_session_is_named_after_it() {
         }
     }
 }
+
+#[test]
+#[serial]
+fn board_opens_only_when_configured() {
+    let ctrl_b = KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL);
+    let mut app = make_app(false);
+    {
+        let _config = ProfileConfigGuard::new(r#"{"claude":{"profiles":{}}}"#);
+        handle_input(&mut app, ctrl_b);
+        assert_eq!(app.mode, Mode::Browsing);
+        assert!(app.status_message.take().unwrap().0.contains("board.path"));
+    }
+    {
+        let _config = ProfileConfigGuard::new(
+            r#"{"board":{"path":"/nonexistent/board.md","colors":{"Active":"nocolor"}}}"#,
+        );
+        handle_input(&mut app, ctrl_b);
+        assert_eq!(app.mode, Mode::Browsing);
+        assert!(app.status_message.take().unwrap().0.contains("Active"));
+    }
+    let _config = ProfileConfigGuard::new(r#"{"board":{"path":"/nonexistent/board.md"}}"#);
+    handle_input(&mut app, ctrl_b);
+    assert_eq!(app.mode, Mode::Board);
+    handle_input(&mut app, ctrl_b);
+    assert_eq!(app.mode, Mode::Browsing);
+}

@@ -33,6 +33,8 @@ pub struct Pane {
     pub term: EmbeddedTerm,
     /// `Some(success)` when the program ended and its last screen is kept.
     pub ended: Option<bool>,
+    /// Set on chats that belong to the board, to the profile each serves.
+    pub board_profile: Option<String>,
     launch: Option<NewSessionLaunch>,
     profile: Option<String>,
     started: Instant,
@@ -60,7 +62,21 @@ pub(super) struct PaneRequest {
 impl App {
     /// Whether keys go to the chat instead of the list.
     pub fn chat_focused(&self) -> bool {
-        self.focus_chat && self.active_pane.is_some() && self.mode == Mode::Browsing
+        self.focus_chat
+            && matches!(self.mode, Mode::Browsing | Mode::Board)
+            && !self.picking_profile()
+            && self.shown_pane().is_some()
+    }
+
+    /// The chat on screen: the board has its own.
+    pub fn shown_pane(&self) -> Option<usize> {
+        if self.mode == Mode::Board {
+            self.panes
+                .iter()
+                .position(|p| p.board_profile.as_ref() == Some(&self.board_profile))
+        } else {
+            self.active_pane
+        }
     }
 
     /// Command that joins a session already running in the background.
@@ -70,8 +86,9 @@ impl App {
             .map(|live| attach_command(&session.id, &live.config_dir))
     }
 
-    pub fn active_pane_mut(&mut self) -> Option<&mut Pane> {
-        self.panes.get_mut(self.active_pane?)
+    pub fn shown_pane_mut(&mut self) -> Option<&mut Pane> {
+        let index = self.shown_pane()?;
+        self.panes.get_mut(index)
     }
 
     pub fn pane_of(&self, session: &Session) -> Option<usize> {
@@ -80,17 +97,17 @@ impl App {
             .position(|p| p.session.agent == session.agent && p.session.id == session.id)
     }
 
-    fn show_pane(&mut self, index: usize) {
+    pub(super) fn show_pane(&mut self, index: usize) {
         self.active_pane = Some(index);
         self.focus_chat = true;
         self.conversation = None;
         self.mode = Mode::Browsing;
-        self.select_pane_session(index);
+        let id = self.panes[index].session.id.clone();
+        self.select_listed(&id);
     }
 
-    /// Put the list cursor on the chat's entry, so list keys act on it.
-    fn select_pane_session(&mut self, index: usize) {
-        let id = self.panes[index].session.id.clone();
+    /// Put the list cursor on a session, so list keys act on it.
+    pub(super) fn select_listed(&mut self, id: &str) {
         let listed = |app: &App| {
             app.display_entries
                 .iter()
@@ -142,13 +159,19 @@ impl App {
     }
 
     pub(super) fn open_pane(&mut self, request: PaneRequest) -> Result<(), String> {
+        let index = self.add_pane(request)?;
+        self.show_pane(index);
+        Ok(())
+    }
+
+    /// Start a chat without switching to it. Returns its index.
+    pub(super) fn add_pane(&mut self, request: PaneRequest) -> Result<usize, String> {
         let session = match request.session {
             Some(session) => session,
             None => self.pending_session(&request.cmd, request.agent),
         };
         if let Some(index) = self.pane_of(&session) {
-            self.show_pane(index);
-            return Ok(());
+            return Ok(index);
         }
         let live = self.live_session(&session).cloned();
         let script = match (request.agent, live) {
@@ -161,7 +184,8 @@ impl App {
             }
             (Agent::Claude, Some(_)) => request.cmd.clone(),
             (Agent::Claude, None) => {
-                background_script(&request.cmd).unwrap_or_else(|| request.cmd.clone())
+                let resumed = (!session.id.starts_with(PENDING)).then_some(session.id.as_str());
+                background_script(&request.cmd, resumed).unwrap_or_else(|| request.cmd.clone())
             }
             (Agent::Codex, _) => request.cmd.clone(),
         };
@@ -180,14 +204,14 @@ impl App {
             session,
             term,
             ended: None,
+            board_profile: None,
             launch: request.launch,
             profile: request.profile,
             started: now,
             last_identify: now,
         });
         self.list_pane_sessions();
-        self.show_pane(self.panes.len() - 1);
-        Ok(())
+        Ok(self.panes.len() - 1)
     }
 
     pub(super) fn open_or_report(&mut self, request: PaneRequest) {
@@ -232,21 +256,32 @@ impl App {
     pub(super) fn take_event(&mut self, event: Event) -> Option<KeyEvent> {
         match event {
             Event::Key(key) if key.kind == KeyEventKind::Release => None,
+            // Works from the chat too, which is the one it switches.
+            Event::Key(key) if self.is_profile_key(key) => {
+                self.pick_chat_profile();
+                None
+            }
             Event::Key(key) if self.chat_focused() => {
                 self.chat_key(key);
                 None
             }
             Event::Key(key)
-                if self.mode == Mode::Browsing
-                    && (is_focus_key(key) || is_focus_arrow(key, KeyCode::Right)) =>
+                if (self.mode == Mode::Browsing
+                    && (is_focus_key(key) || is_focus_arrow(key, KeyCode::Right)))
+                    || (self.mode == Mode::Board && is_focus_key(key)) =>
             {
-                self.focus_chat = self.active_pane.is_some();
+                if self.shown_pane().is_some() {
+                    self.focus_chat = true;
+                } else if self.active_pane.is_some() {
+                    self.focus_chat = true;
+                    self.mode = Mode::Browsing;
+                }
                 None
             }
             Event::Key(key) => Some(key),
             Event::Paste(text) => {
                 if self.chat_focused() {
-                    if let Some(pane) = self.active_pane_mut() {
+                    if let Some(pane) = self.shown_pane_mut() {
                         pane.term.paste(&text);
                     }
                 } else if self.mode == Mode::Browsing {
@@ -287,6 +322,16 @@ impl App {
             custom_title: Some(title),
             agent,
             source_path: None,
+        }
+    }
+
+    /// Entry for a running session that has no transcript yet.
+    pub(super) fn untold_session(&mut self, id: &str, cwd: &str, title: &str) -> Session {
+        let cmd = format!("cd {} && claude -n {}", quote(cwd), quote(title));
+        self.awaiting.insert(id.to_string());
+        Session {
+            id: id.to_string(),
+            ..self.pending_session(&cmd, Agent::Claude)
         }
     }
 
@@ -348,7 +393,7 @@ impl App {
             Some(active) if active > index => Some(active - 1),
             active => active,
         };
-        if self.active_pane.is_none() {
+        if self.shown_pane().is_none() {
             self.focus_chat = false;
         }
         // Nothing was ever said, so there is no session behind this entry.
@@ -363,24 +408,37 @@ impl App {
         let pane = &self.panes[index];
         let pending = pane.session.id.starts_with(PENDING);
         if let Some(short) = pane.term.session_id() {
-            if !pending {
+            if pane.session.id.starts_with(&short) {
                 return;
             }
+            // Not the session we asked for: a new one, a fork, or a copy that
+            // Claude made of one it considers busy.
             let Some(id) = self.live.keys().find(|id| id.starts_with(&short)).cloned() else {
                 return;
             };
-            if let Some(profile) = &pane.profile {
+            let profile = pane
+                .profile
+                .as_ref()
+                .or_else(|| self.session_profiles.get(&pane.session.id))
+                .cloned();
+            if let Some(profile) = profile {
                 let home = get_claude_home();
                 if !crate::router::load_session_profiles(&home).contains_key(&id)
-                    && crate::router::save_session_profile(&home, &id, profile).is_ok()
+                    && crate::router::save_session_profile(&home, &id, &profile).is_ok()
                 {
-                    self.session_profiles.insert(id.clone(), profile.clone());
+                    self.session_profiles.insert(id.clone(), profile);
                 }
             }
             let old = pane.session.clone();
             self.panes[index].session.id = id.clone();
             let renamed = self.panes[index].session.clone();
-            self.replace_listed(&old, renamed);
+            if pending {
+                self.replace_listed(&old, renamed);
+            } else {
+                self.add_sessions(vec![renamed]);
+                self.select_listed(&id);
+                self.set_status("Claude opened a copy of this session".to_string());
+            }
             self.awaiting.insert(id);
             return;
         }
@@ -494,7 +552,7 @@ impl App {
     }
 
     /// True when the same request was just warned about.
-    fn confirmed(&mut self, what: &str) -> bool {
+    pub(super) fn confirmed(&mut self, what: &str) -> bool {
         let again = self
             .confirming
             .take()
@@ -507,11 +565,12 @@ impl App {
 
     /// Key press while the chat has the focus.
     pub(super) fn chat_key(&mut self, key: KeyEvent) {
-        if is_focus_key(key) || is_focus_arrow(key, KeyCode::Left) {
+        let to_list = self.mode == Mode::Browsing && is_focus_arrow(key, KeyCode::Left);
+        if is_focus_key(key) || to_list {
             self.focus_chat = false;
             return;
         }
-        let Some(index) = self.active_pane else { return };
+        let Some(index) = self.shown_pane() else { return };
         if self.panes[index].ended.is_some() {
             self.remove_pane(index);
         } else {
@@ -522,15 +581,23 @@ impl App {
     pub(super) fn mouse(&mut self, event: MouseEvent) {
         let at = Position::new(event.column, event.row);
         let press = event.kind == MouseEventKind::Down(MouseButton::Left);
-        if self.chat_area.contains(at) && self.mode == Mode::Browsing {
+        if self.chat_area.contains(at) && matches!(self.mode, Mode::Browsing | Mode::Board) {
             if press {
-                self.focus_chat = self.active_pane.is_some();
+                self.focus_chat = self.shown_pane().is_some();
             }
             let area = self.chat_area;
-            if let Some(pane) = self.active_pane_mut() {
+            if let Some(pane) = self.shown_pane_mut() {
                 pane.term.mouse(event, area);
             }
             return;
+        }
+        if self.mode == Mode::Board {
+            match event.kind {
+                MouseEventKind::ScrollUp => self.board_scroll(-1),
+                MouseEventKind::ScrollDown => self.board_scroll(1),
+                _ if press => self.focus_chat = false,
+                _ => {}
+            }
         }
         if self.mode != Mode::Browsing || !self.list_area.contains(at) {
             return;
@@ -604,22 +671,37 @@ fn quoted_option(cmd: &str, option: &str) -> Option<String> {
 }
 
 /// Turn a Claude launch command into one that starts the session in Claude
-/// Code's background service and attaches to it.
+/// Code's background service and attaches to it. `resumed` is the session the
+/// command continues, if any.
+///
+/// The service puts idle sessions to sleep. Resuming one of those would start
+/// a copy under a new ID, so a session it knows is attached to, which wakes it.
 ///
 /// The service refuses some launches, for instance in a folder that is not
 /// trusted yet. The session then opens directly, where Claude can ask.
-fn background_script(cmd: &str) -> Option<String> {
+fn background_script(cmd: &str, resumed: Option<&str>) -> Option<String> {
     let shell = std::env::var("SHELL").unwrap_or_default();
     if shell.ends_with("/fish") {
         return None;
     }
     let (dir, launch) = split_cd(cmd)?;
     let (launcher, arguments) = launch.split_once(' ').unwrap_or((launch, ""));
+    let known = resumed.map_or_else(
+        || "agent_session_id=".to_string(),
+        |id| {
+            let id = short_id(id);
+            format!(
+                "agent_session_id=$({launcher} agents --json --all 2>/dev/null </dev/null | \
+                 grep -q '\"id\": *\"{id}\"' && echo {id})"
+            )
+        },
+    );
     Some(format!(
-        "cd {dir} && {{ printf 'Starting...'; \
+        "cd {dir} && {{ printf 'Starting...'; {known}; \
+         if [ -z \"$agent_session_id\" ]; then \
          agent_session_out=$({launcher} --bg {arguments} 2>&1 </dev/null); \
          agent_session_id=$(printf '%s\\n' \"$agent_session_out\" | \
-         sed -n 's/^backgrounded [^ ]* \\([0-9a-f]\\{{8\\}}\\).*/\\1/p'); \
+         sed -n 's/^backgrounded [^ ]* \\([0-9a-f]\\{{8\\}}\\).*/\\1/p'); fi; \
          printf '\\r\\033[K'; \
          if [ -n \"$agent_session_id\" ]; then \
          printf '\\033]{SESSION_OSC};%s\\007' \"$agent_session_id\"; \
@@ -745,7 +827,7 @@ mod tests {
     #[test]
     fn background_launch_attaches_or_falls_back() {
         let cmd = "cd '/' && launch -r old -n 'It'\\''s'";
-        let script = background_script(cmd).unwrap();
+        let script = background_script(cmd, None).unwrap();
         // The service picks the ID, and its answer may follow other output.
         let ok = format!(
             "launch() {{ case \"$1\" in --bg) echo noise; \
@@ -763,6 +845,63 @@ mod tests {
         let out = sh(&refused);
         assert!(!out.contains("7717"));
         assert!(out.ends_with("RAN -r old -n It's\n"), "{out:?}");
+    }
+
+    #[test]
+    fn sessions_the_service_knows_are_woken_instead_of_copied() {
+        let cmd = "cd '/' && launch -r 1a2b3c4d-0000 -n 'x'";
+        let script = background_script(cmd, Some("1a2b3c4d-0000")).unwrap();
+        let run = |listed: &str| {
+            sh(&format!(
+                "launch() {{ case \"$1\" in agents) echo '[{{\"id\": \"{listed}\"}}]';; \
+                 --bg) echo \"backgrounded · 99999999 · name\";; \
+                 *) echo \"RAN $*\";; esac; }}; {script}"
+            ))
+        };
+        let known = run("1a2b3c4d");
+        assert!(known.contains("\x1b]7717;1a2b3c4d\x07"), "{known:?}");
+        assert!(known.ends_with("RAN attach 1a2b3c4d\n"), "{known:?}");
+        assert!(run("55555555").ends_with("RAN attach 99999999\n"));
+    }
+
+    #[test]
+    fn a_copy_is_listed_next_to_its_original() {
+        let original = session("aaaaaaaa-1111", Agent::Claude, "Original");
+        let mut app = app(vec![original.clone()]);
+        app.live.insert(
+            "bbbbbbbb-2222".into(),
+            LiveSession {
+                status: LiveStatus::Idle,
+                since_ms: 0,
+                background: true,
+                config_dir: "/home/x/.claude-two".into(),
+                cwd: String::new(),
+                name: None,
+            },
+        );
+        let script = format!("printf '\\033]{SESSION_OSC};bbbbbbbb\\007'; cat");
+        let now = Instant::now();
+        app.panes.push(Pane {
+            session: original,
+            title: "Original".into(),
+            term: EmbeddedTerm::spawn_shell(&script, 10, 40).unwrap(),
+            ended: None,
+            board_profile: None,
+            launch: None,
+            profile: None,
+            started: now,
+            last_identify: now,
+        });
+        until(&mut app, "the copy", |app| {
+            app.panes[0].session.id == "bbbbbbbb-2222"
+        });
+        let mut ids: Vec<&str> = app.sessions.iter().map(|s| s.id.as_str()).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, ["aaaaaaaa-1111", "bbbbbbbb-2222"]);
+        assert!(app.status_message.as_ref().unwrap().0.contains("copy"));
+        // Untagged, so the label comes from where it runs.
+        let copy = app.panes[0].session.clone();
+        assert_eq!(app.effective_session_profile(&copy), Some("two"));
     }
 
     #[test]
@@ -878,6 +1017,8 @@ mod tests {
                 since_ms: 0,
                 background: false,
                 config_dir: "/tmp".into(),
+                cwd: String::new(),
+                name: None,
             },
         );
         let pending = app.pending_session(&cmd, Agent::Claude);
@@ -894,6 +1035,7 @@ mod tests {
             title: "Fresh one".into(),
             term,
             ended: None,
+            board_profile: None,
             launch: None,
             profile: None,
             started: now,
@@ -910,8 +1052,14 @@ mod tests {
                 since_ms: 0,
                 background: true,
                 config_dir: "/tmp".into(),
+                cwd: String::new(),
+                name: None,
             },
         );
+        // The list can find the session before its chat does.
+        let mut early = app.sessions[0].clone();
+        early.id = id.into();
+        app.add_sessions(vec![early]);
         until(&mut app, "the session ID", |app| app.panes[0].session.id == id);
         assert_eq!(app.sessions.len(), 2);
         let listed = app.sessions.iter().find(|s| s.id == id).unwrap().clone();

@@ -52,6 +52,10 @@ pub fn handle_input(app: &mut App, key: KeyEvent) -> Action {
 
     match app.mode {
         Mode::Browsing => handle_browse(app, key),
+        Mode::Board => {
+            app.board_key(key);
+            Action::Continue
+        }
         Mode::Conversation => handle_conversation(app, key),
         Mode::ConversationSearch => handle_conversation_search(app, key),
         Mode::ConfirmArchive => handle_confirm_archive(app, key),
@@ -195,6 +199,10 @@ fn handle_browse(app: &mut App, key: KeyEvent) -> Action {
                 app.toggle_archived();
                 return Action::Continue;
             }
+            if ctrl && c == 'b' {
+                app.open_board();
+                return Action::Continue;
+            }
             // Ctrl-w closes a running session, like closing its tab.
             if ctrl && c == 'w' {
                 if let Some(idx) = current_selection_idx(app) {
@@ -291,6 +299,10 @@ fn handle_conversation(app: &mut App, key: KeyEvent) -> Action {
     let resumes = key.code == KeyCode::Enter || (ctrl && key.code == KeyCode::Char('o'));
     if app.resume_confirmed && !resumes {
         app.resume_confirmed = false;
+        return Action::Continue;
+    }
+    let changes = resumes || matches!(key.code, KeyCode::Char('t' | 'f'));
+    if changes && app.conversation.as_ref().is_some_and(|c| c.archived) {
         return Action::Continue;
     }
     match key.code {
@@ -436,47 +448,51 @@ fn resume_conversation(app: &mut App) -> Action {
             return Action::Continue;
         }
     }
-    if let Some(conv) = &app.conversation {
-        // Codex sessions resolve to a profile compatible with the
-        // provider they were recorded with; Claude uses its tag.
-        let profile = if conv.session.agent == crate::session::Agent::Codex {
-            app.effective_session_profile(&conv.session)
-        } else {
-            app.session_profiles.get(&conv.session.id).map(String::as_str)
-        };
-        let claude_profile = if conv.session.agent == crate::session::Agent::Claude {
-            profile
-        } else {
-            None
-        };
-        let launcher = match crate::router::claude_launcher(claude_profile) {
-            Ok(launcher) => launcher,
-            Err(error) => {
-                app.set_status(error);
-                return Action::Continue;
-            }
-        };
-        let mut cmd = conv
-            .session
-            .resume_command_with_profiles(&launcher, profile);
-        if let Some(attach) = app.attach_command(&conv.session) {
-            cmd = attach;
-        } else if conv.session.agent == crate::session::Agent::Claude
-            && crate::router::claude_remote_control(
-                app.effective_session_profile(&conv.session),
-            )
-        {
-            cmd.push_str(&crate::session::remote_control_arg(
-                conv.session.custom_title.as_deref(),
-            ));
-        }
-        Action::CopyCommand {
+    let Some(session) = app.conversation.as_ref().map(|c| c.session.clone()) else {
+        return Action::Continue;
+    };
+    match resume_command(app, &session, None) {
+        Ok(cmd) => Action::CopyCommand {
             cmd,
-            title: Some(app.session_terminal_title(&conv.session)),
+            title: Some(app.session_terminal_title(&session)),
+        },
+        Err(error) => {
+            app.set_status(error);
+            Action::Continue
         }
-    } else {
-        Action::Continue
     }
+}
+
+/// Command that continues a session under its own profile, or under
+/// `fallback` when it has none.
+pub(super) fn resume_command(
+    app: &App,
+    session: &crate::session::Session,
+    fallback: Option<&str>,
+) -> Result<String, String> {
+    if let Some(attach) = app.attach_command(session) {
+        return Ok(attach);
+    }
+    let claude = session.agent == crate::session::Agent::Claude;
+    // Codex sessions resolve to a profile compatible with the
+    // provider they were recorded with; Claude uses its tag.
+    let profile = if claude {
+        app.session_profiles
+            .get(&session.id)
+            .map(String::as_str)
+            .or(fallback)
+    } else {
+        app.effective_session_profile(session)
+    };
+    let launcher = crate::router::claude_launcher(profile.filter(|_| claude))?;
+    let mut cmd = session.resume_command_with_profiles(&launcher, profile);
+    let effective = profile.or_else(|| app.effective_session_profile(session));
+    if claude && crate::router::claude_remote_control(effective) {
+        cmd.push_str(&crate::session::remote_control_arg(
+            session.custom_title.as_deref(),
+        ));
+    }
+    Ok(cmd)
 }
 
 fn handle_conversation_search(app: &mut App, key: KeyEvent) -> Action {

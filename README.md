@@ -45,6 +45,46 @@ Resuming a session opens it inside Agent Session, to the right of the list. The 
 
 Live status is available for Claude sessions. It comes from records Claude Code keeps for running processes, an internal format that may change.
 
+### Board
+
+`Ctrl-b` in the list opens a board of your work, read from a Markdown file that you or an agent maintain. Each card shows whether its session is working, waiting, idle, or closed, and for how long. The board refreshes by itself and never writes to the file.
+
+```markdown
+## Active
+- **Fix the login page** [1a2b3c4d]: waiting for the design (01-31)
+- **Plan the release** [no session yet]: starts next week
+
+## Done
+- **Upgrade the database** [5e6f7a8b]: finished without problems (01-20)
+```
+
+The brackets hold a session ID or its first 8 characters. The date is optional. Text in parentheses after a column name is not shown, and neither are columns without cards.
+
+Cards can also show the last message of their session under the note, with who wrote it and when. This is off until you list the profiles it applies to in `messages`. If the board has a chat, only sessions of the profile it is set to show theirs. Sessions of other profiles, and sessions whose profile is not known for certain, show only their title, status, and date.
+
+`Enter` opens the card's chat if it runs in Agent Session, otherwise its conversation, and `Esc` returns to the board. Archived sessions open for reading only. Running sessions that no card mentions appear in a column of their own.
+
+The board can keep a Claude chat below its columns, for instance with an agent that maintains the file and passes work on to your other sessions. `Ctrl-q` moves between cards and chat. The chat belongs to a folder: the session running there opens, otherwise the latest one, otherwise a new one. Claude sessions can message only running sessions of their own profile, so every profile has a separate chat.
+
+With a chat or `paths` configured, cards carry a badge with the profile of their session, and the board is set to one profile. Its cards stand out at the top of each column, those of other profiles are dimmed below them. `Ctrl-p` switches the profile from cards and chat alike, and with it the highlighted cards, the last messages, and the chat. Cards whose profile is not known have no badge and are never dimmed.
+
+Point to the file in `~/.config/agent-session/config.json`:
+
+```json
+{
+  "board": {
+    "path": "~/notes/board.md",
+    "done": "Done",
+    "ignore": ["Planner"],
+    "messages": ["primary"],
+    "chat": { "dir": "~/agents/planner", "profile": "primary", "title": "Planner" },
+    "colors": { "Active": "green", "secondary": "red" }
+  }
+}
+```
+
+Only `path` is required. `paths` lets a profile keep its cards in another file, for instance `"paths": { "secondary": "~/notes/board-secondary.md" }`. All files show as one board, and columns of the same name are joined. `done` names the column to hide until you press `b`, `ignore` lists titles or IDs of sessions that need no card, `messages` lists the profiles whose sessions show their last message, `chat` names the folder of the chat, with the profile to start with and the title for new sessions there, and `colors` sets the colors of columns and of profile badges, by name (`red`, `lightblue`) or as `#rrggbb`.
+
 ### Cross-Agent Transfer And Fork
 
 This is what sets Agent Session apart from a single-agent history viewer. From the fork picker you can clone any session into either agent. The conversation is reconstructed into a real, native session file that the target's own CLI can resume directly.
@@ -55,7 +95,7 @@ Titles travel with the clone: a same-agent copy is labeled `(fork)` and a cross-
 
 Beyond browsing, you can rename sessions with custom titles, archive sessions out of the active list without deleting them, and move a session to a different project directory.
 
-New Claude and Codex sessions ask which profile to use. The selected profile is saved as soon as the session appears, so another terminal can list and resume it with the same profile while it is still running. Use `Ctrl-p` to change a session's saved profile.
+New Claude and Codex sessions ask which profile to use. The selected profile is saved as soon as the session appears, so another terminal can list and resume it with the same profile while it is still running. Claude sessions started in a plain terminal get theirs saved once Agent Session sees them running, if they use `~/.claude-<name>` with a profile listed in `config.json`. Use `Ctrl-p` to change a session's saved profile.
 
 ### Local Profiles
 
@@ -131,6 +171,7 @@ Action shortcuts use a `Ctrl` prefix so that plain typing always goes to the sea
 | `Ctrl-a`            | Archive the selected session                   |
 | `Ctrl-v`            | Move the session to another project            |
 | `Ctrl-f`            | Fork or transfer the session to another agent  |
+| `Ctrl-b`            | Open the board, if one is configured           |
 | `Ctrl-q`            | Move between the list and the open chat        |
 | `Ctrl-w`            | Close the selected running session             |
 | `Esc`               | Clear the filter, then quit                    |

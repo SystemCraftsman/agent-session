@@ -2,6 +2,7 @@ pub mod codex;
 pub mod convert;
 pub mod discovery;
 pub mod filter;
+mod last_message;
 pub mod live;
 mod profiles;
 pub mod router;

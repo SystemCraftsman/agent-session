@@ -511,7 +511,7 @@ fn is_codex_injected(raw_text: &str) -> bool {
 }
 
 /// Extract concatenated text from a Codex `message` payload's content blocks.
-fn message_text(payload: &Value) -> String {
+pub(crate) fn message_text(payload: &Value) -> String {
     payload
         .get("content")
         .and_then(|c| c.as_array())

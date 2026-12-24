@@ -40,6 +40,28 @@ pub fn find_session(claude_home: &Path, id: &str) -> Option<Session> {
         .and_then(|path| parse_session_file(&path))
 }
 
+/// Load the sessions whose ID starts with `prefix`, live or archived ones.
+pub fn find_sessions_by_prefix(claude_home: &Path, prefix: &str, archived: bool) -> Vec<Session> {
+    let subdir = if archived {
+        "projects-archive"
+    } else {
+        "projects"
+    };
+    fs::read_dir(claude_home.join(subdir))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|project| fs::read_dir(project.path()).ok())
+        .flat_map(|files| files.flatten())
+        .filter(|file| {
+            let name = file.file_name();
+            let name = name.to_string_lossy();
+            name.starts_with(prefix) && name.ends_with(".jsonl")
+        })
+        .filter_map(|file| parse_session_file(&file.path()))
+        .collect()
+}
+
 /// Discover archived sessions under `claude_home/projects-archive/`, the
 /// directory [`archive`](crate::tui) moves sessions into. Empty when nothing has
 /// been archived.

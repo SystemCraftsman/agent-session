@@ -10,6 +10,91 @@ use serde::Deserialize;
 struct Config {
     #[serde(default)]
     claude: ClaudeConfig,
+    board: Option<BoardConfig>,
+}
+
+/// Where the board view finds its file and how it treats the columns.
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct BoardConfig {
+    path: String,
+    /// Profiles that keep their cards in a file of their own.
+    #[serde(default)]
+    pub(crate) paths: BTreeMap<String, String>,
+    /// Column of finished work, hidden until asked for.
+    pub(crate) done: Option<String>,
+    /// Titles or IDs of sessions that need no card.
+    #[serde(default)]
+    pub(crate) ignore: Vec<String>,
+    /// Profiles whose sessions show their last message. Others may hold text
+    /// that does not belong on a screen, so none do unless named here. With a
+    /// chat, it is also limited to the profile the chat is set to.
+    #[serde(default)]
+    pub(crate) messages: Vec<String>,
+    /// A Claude chat to keep below the columns.
+    pub(crate) chat: Option<BoardChat>,
+    #[serde(default)]
+    colors: BTreeMap<String, String>,
+}
+
+/// The chat is named by its folder, so archiving the session does not break it.
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct BoardChat {
+    dir: String,
+    /// Profile and title for a new session, when the folder has none.
+    pub(crate) profile: Option<String>,
+    pub(crate) title: Option<String>,
+}
+
+impl BoardChat {
+    pub(crate) fn dir(&self) -> PathBuf {
+        expand_home(&self.dir)
+    }
+}
+
+fn expand_home(path: &str) -> PathBuf {
+    match (path.strip_prefix("~/"), dirs::home_dir()) {
+        (Some(rest), Some(home)) => home.join(rest),
+        _ => PathBuf::from(path),
+    }
+}
+
+impl BoardConfig {
+    /// The files of the board, each with the profile it belongs to, if any.
+    pub(crate) fn files(&self) -> Vec<(PathBuf, Option<String>)> {
+        let mut files = vec![(expand_home(&self.path), None)];
+        for (profile, path) in &self.paths {
+            let path = expand_home(path);
+            match files.iter_mut().find(|(known, _)| *known == path) {
+                // Shared, so the file does not tell.
+                Some((_, owner)) => *owner = None,
+                None => files.push((path, Some(profile.clone()))),
+            }
+        }
+        files
+    }
+
+    /// Whether the profile the board is set to makes a difference.
+    pub(crate) fn has_profiles(&self) -> bool {
+        self.chat.is_some() || !self.paths.is_empty()
+    }
+
+    /// Color chosen for a column or a profile.
+    pub(crate) fn color(&self, name: &str) -> Option<ratatui::style::Color> {
+        self.colors.get(name)?.parse().ok()
+    }
+}
+
+pub(crate) fn board_config() -> Result<Option<BoardConfig>, String> {
+    let path = config_path()?;
+    let board = read_config(&path)?.and_then(|config| config.board);
+    if let Some(board) = &board {
+        if let Some(column) = board.colors.keys().find(|c| board.color(c).is_none()) {
+            return Err(format!("Unknown color for board column {column}"));
+        }
+    }
+    Ok(board)
 }
 
 #[derive(Default, Deserialize)]
@@ -126,6 +211,13 @@ pub(crate) fn claude_profiles() -> Result<Vec<String>, String> {
         None => shell_launchers()?,
     };
     Ok(profiles.into_keys().collect())
+}
+
+/// Claude profiles listed in config.json. None without such a list.
+pub(crate) fn listed_claude_profiles() -> Vec<String> {
+    let listed = config_path().and_then(|path| configured_launchers(&path));
+    let launchers = listed.ok().flatten().unwrap_or_default();
+    launchers.into_keys().collect()
 }
 
 fn launcher_at(path: &Path, profile: Option<&str>) -> Result<String, String> {

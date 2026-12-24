@@ -45,6 +45,26 @@ fn session_profiles_path(claude_home: &Path) -> PathBuf {
     claude_home.join("agent-session-profiles.json")
 }
 
+/// The map to change and save again. Unlike when showing it, tags that cannot
+/// be read are an error, or saving would drop them.
+fn saved_session_profiles(home: &Path) -> std::io::Result<HashMap<String, String>> {
+    match fs::read_to_string(session_profiles_path(home)) {
+        Ok(json) => Ok(serde_json::from_str(&json)?),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(HashMap::new()),
+        Err(error) => Err(error),
+    }
+}
+
+/// Replace the sidecar in one step, so nobody reads half of it.
+fn write_session_profiles(home: &Path, json: &str) -> std::io::Result<()> {
+    let path = session_profiles_path(home);
+    let partial = path.with_extension(format!("{}.tmp", std::process::id()));
+    fs::write(&partial, json)?;
+    fs::rename(&partial, &path).inspect_err(|_| {
+        let _ = fs::remove_file(&partial);
+    })
+}
+
 /// Load the session-id -> profile map. Returns an empty map when the sidecar is
 /// absent or unreadable, so a missing/corrupt file never breaks the browser.
 pub fn load_session_profiles(claude_home: &Path) -> HashMap<String, String> {
@@ -56,7 +76,7 @@ pub fn load_session_profiles(claude_home: &Path) -> HashMap<String, String> {
 
 /// Tag `id` with a shell-safe profile name, or clear the tag when empty.
 pub fn save_session_profile(claude_home: &Path, id: &str, profile: &str) -> std::io::Result<()> {
-    let mut map = load_session_profiles(claude_home);
+    let mut map = saved_session_profiles(claude_home)?;
     if profile.is_empty() {
         map.remove(id);
     } else if crate::profiles::valid_name(profile) {
@@ -68,7 +88,7 @@ pub fn save_session_profile(claude_home: &Path, id: &str, profile: &str) -> std:
         ));
     }
     let json = serde_json::to_string_pretty(&map).unwrap_or_else(|_| "{}".to_string());
-    fs::write(session_profiles_path(claude_home), json)
+    write_session_profiles(claude_home, &json)
 }
 
 /// Profile names Codex defines natively. Since Codex v0.153 each profile lives
@@ -175,7 +195,7 @@ pub fn save_codex_session_profile(
     profile: &str,
     known: &[String],
 ) -> std::io::Result<()> {
-    let mut map = load_session_profiles(codex_home);
+    let mut map = saved_session_profiles(codex_home)?;
     if profile.is_empty() {
         map.remove(id);
     } else if known.iter().any(|k| k == profile) {
@@ -187,7 +207,7 @@ pub fn save_codex_session_profile(
         ));
     }
     let json = serde_json::to_string_pretty(&map).unwrap_or_else(|_| "{}".to_string());
-    fs::write(session_profiles_path(codex_home), json)
+    write_session_profiles(codex_home, &json)
 }
 
 /// Resolve a tagged Claude session's launcher without changing the global default.
@@ -244,6 +264,12 @@ mod tests {
                 .map(String::as_str),
             Some("team-extra")
         );
+        // Nothing but the sidecar is left, and a damaged one is not replaced.
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
+        fs::write(session_profiles_path(tmp.path()), "{ \"a\": ").unwrap();
+        assert!(save_session_profile(tmp.path(), "session", "team").is_err());
+        let kept = fs::read_to_string(session_profiles_path(tmp.path())).unwrap();
+        assert_eq!(kept, "{ \"a\": ");
     }
 
     #[test]

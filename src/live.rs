@@ -43,9 +43,20 @@ pub struct LiveSession {
     pub background: bool,
     /// Config directory of the profile that runs it.
     pub config_dir: PathBuf,
+    /// Folder it was started in.
+    pub cwd: String,
+    pub name: Option<String>,
 }
 
 impl LiveSession {
+    /// Profile it runs under, going by the usual `~/.claude-<profile>` name.
+    pub fn profile(&self) -> Option<&str> {
+        self.config_dir
+            .file_name()?
+            .to_str()?
+            .strip_prefix(".claude-")
+    }
+
     /// Status and how long it has lasted, such as `waiting 5m`.
     pub fn label(&self) -> String {
         match self.lasted() {
@@ -56,11 +67,16 @@ impl LiveSession {
 
     /// How long the status has lasted, such as `5m`.
     pub fn lasted(&self) -> Option<String> {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_millis() as u64);
-        elapsed(self.since_ms, now)
+        since(self.since_ms)
     }
+}
+
+/// Time passed since a moment in Unix milliseconds, such as `5m`.
+pub fn since(at_ms: u64) -> Option<String> {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64);
+    elapsed(at_ms, now)
 }
 
 fn elapsed(since_ms: u64, now_ms: u64) -> Option<String> {
@@ -149,6 +165,7 @@ fn parse_record(raw: &[u8], config_dir: &Path) -> Option<(String, LiveSession)> 
         .get("statusUpdatedAt")
         .and_then(Value::as_u64)
         .unwrap_or(0);
+    let text = |key: &str| record.get(key).and_then(Value::as_str).map(str::to_string);
     let background = matches!(
         record.get("kind").and_then(Value::as_str),
         Some("bg" | "background")
@@ -160,6 +177,8 @@ fn parse_record(raw: &[u8], config_dir: &Path) -> Option<(String, LiveSession)> 
             since_ms,
             background,
             config_dir: config_dir.to_path_buf(),
+            cwd: text("cwd").unwrap_or_default(),
+            name: text("name").filter(|name| !name.is_empty()),
         },
     ))
 }
