@@ -5,7 +5,7 @@
 //! ## Column (an optional note)
 //! - **Title** [session ID or its first 8 characters] #label: text (MM-DD)
 //! ```
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -23,7 +23,6 @@ use crate::live::{LiveSession, LiveStatus};
 use crate::profiles::BoardConfig;
 use crate::session::{Agent, Session};
 
-const ALL_LABELS: &str = "all";
 const MIN_COLUMN_WIDTH: u16 = 34;
 /// Lower than this, the board and its chat take turns.
 const MIN_CHAT_HEIGHT: u16 = 26;
@@ -63,6 +62,40 @@ struct Column {
     done: bool,
 }
 
+/// What the open picker is for.
+#[derive(Clone, PartialEq)]
+enum Pick {
+    BoardProfile,
+    /// Label whose sessions change to another profile, then that profile, then
+    /// whether to go ahead.
+    Label,
+    LabelProfile(String),
+    LabelMove { label: String, profile: String },
+}
+
+/// What a change of profile means for the sessions with a label.
+#[derive(Default)]
+struct LabelMove {
+    ready: Vec<Session>,
+    /// At work, waiting for an answer, or not ours to close.
+    busy: usize,
+    /// Codex may have to convert a session, so those are changed one by one.
+    codex: usize,
+}
+
+impl LabelMove {
+    fn left(&self) -> String {
+        let mut left = String::new();
+        if self.busy > 0 {
+            left.push_str(&format!(", {} busy", self.busy));
+        }
+        if self.codex > 0 {
+            left.push_str(&format!(", {} Codex", self.codex));
+        }
+        left
+    }
+}
+
 pub struct Board {
     config: BoardConfig,
     columns: Vec<Column>,
@@ -72,16 +105,16 @@ pub struct Board {
     show_done: bool,
     col: usize,
     rows: Vec<ListState>,
-    /// Label whose cards go first, if one was chosen.
-    label: Option<String>,
-    /// Profiles or labels to choose from, and the one under the cursor.
+    /// What to choose from, and the one under the cursor.
     picker: Option<(Vec<String>, usize)>,
-    picks_label: bool,
+    picks: Pick,
+    /// `Ctrl-l` was pressed, which only means something together with `p`.
+    after_label_key: bool,
     /// Transcripts being followed, by session ID.
     tails: HashMap<String, Tail>,
 }
 
-fn is_id(text: &str) -> bool {
+pub(super) fn is_id(text: &str) -> bool {
     text.len() >= 8 && text.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
 }
 
@@ -138,6 +171,15 @@ fn parse_card(item: &str) -> Card {
     }
 }
 
+/// Labels of the cards that name a session.
+pub(super) fn card_labels(source: &str) -> Vec<(String, Vec<String>)> {
+    let cards = parse(source).into_iter().flat_map(|(_, cards)| cards);
+    cards
+        .filter(|card| card.session_id().is_some() && !card.labels.is_empty())
+        .map(|card| (card.id, card.labels))
+        .collect()
+}
+
 /// `#one #two`. Nothing else may stand between the ID and the colon.
 fn parse_labels(text: &str) -> Option<Vec<String>> {
     let valid = |c: char| c.is_alphanumeric() || matches!(c, '-' | '_');
@@ -164,22 +206,22 @@ impl Board {
             show_done: false,
             col: 0,
             rows: Vec::new(),
-            label: None,
             picker: None,
-            picks_label: false,
+            picks: Pick::BoardProfile,
+            after_label_key: false,
             tails: HashMap::new(),
         }
     }
 
     /// Reread the files. `open` lists the open sessions as ID and card, for the
-    /// ones the board does not mention. `owner` tells the profile of a card.
-    /// Cards with the chosen label go first, among them those of `profile`.
-    /// Otherwise the order of the files stays.
+    /// ones the board does not mention. `complete` adds what is known of the
+    /// session behind a card. Cards of `profile` go first. Otherwise the order
+    /// of the files stays.
     fn reload(
         &mut self,
         profile: &str,
         open: BTreeMap<String, Card>,
-        owner: impl Fn(&Card) -> Option<String>,
+        complete: impl Fn(&mut Card),
     ) {
         self.error = None;
         let mut merged: Vec<(String, Vec<Card>)> = Vec::new();
@@ -195,7 +237,8 @@ impl Board {
             let source = self.sources.get(&path).map_or("", String::as_str);
             for (name, mut cards) in parse(source) {
                 for card in &mut cards {
-                    card.owner = owner(card).or_else(|| file_owner.clone());
+                    card.owner = file_owner.clone();
+                    complete(card);
                 }
                 // Files share their columns.
                 match merged.iter_mut().find(|(known, _)| *known == name) {
@@ -237,7 +280,7 @@ impl Board {
                         .any(|known| id.starts_with(known))
             })
             .map(|(_, mut card)| {
-                card.owner = owner(&card);
+                complete(&mut card);
                 card
             })
             .collect();
@@ -251,30 +294,14 @@ impl Board {
             });
         }
         for column in &mut columns {
-            column.cards.sort_by_key(|card| {
-                let rank = match &card.owner {
-                    _ if profile.is_empty() => 0,
-                    Some(owner) if owner == profile => 0,
-                    None => 1,
-                    Some(_) => 2,
-                };
-                (!self.has_label(card), rank)
+            column.cards.sort_by_key(|card| match &card.owner {
+                _ if profile.is_empty() => 0,
+                Some(owner) if owner == profile => 0,
+                None => 1,
+                Some(_) => 2,
             });
         }
         self.keep_card(|board| board.columns = columns);
-    }
-
-    /// Whether a card has the chosen label. Without a choice, all do.
-    fn has_label(&self, card: &Card) -> bool {
-        self.label.as_ref().map_or(true, |label| card.labels.contains(label))
-    }
-
-    /// Labels from the configuration and any others on cards.
-    fn labels(&self) -> Vec<String> {
-        let cards = self.columns.iter().flat_map(|c| &c.cards);
-        let configured = self.config.labels.keys();
-        let labels: BTreeSet<&String> = cards.flat_map(|c| &c.labels).chain(configured).collect();
-        labels.into_iter().cloned().collect()
     }
 
     /// Show every column from its first card.
@@ -427,30 +454,146 @@ impl App {
         } else {
             let current = profiles.iter().position(|p| *p == self.board_profile);
             board.picker = Some((profiles, current.unwrap_or(0)));
-            board.picks_label = false;
+            board.picks = Pick::BoardProfile;
         }
     }
 
-    /// Like the profile, the label can be chosen from the chat too.
-    pub(super) fn is_label_key(&self, key: KeyEvent) -> bool {
-        key.code == KeyCode::Char('l')
-            && key.modifiers == KeyModifiers::CONTROL
-            && self.mode == Mode::Board
-            && !self.picking()
-            && self.board.as_ref().is_some_and(|b| !b.labels().is_empty())
+    /// `Ctrl-l` and then `p`, with or without letting go of Ctrl, changes the
+    /// profile of all sessions with a label. Works from the chat too.
+    pub(super) fn is_label_sequence(&mut self, key: KeyEvent) -> bool {
+        if self.mode != Mode::Board || self.picking() {
+            return false;
+        }
+        let Some(board) = &mut self.board else {
+            return false;
+        };
+        let ctrl = key.modifiers == KeyModifiers::CONTROL;
+        let started = std::mem::replace(
+            &mut board.after_label_key,
+            ctrl && key.code == KeyCode::Char('l'),
+        );
+        if board.after_label_key {
+            self.set_status("Ctrl-l  p moves the sessions of a label to a profile".to_string());
+            return true;
+        }
+        if !started {
+            return false;
+        }
+        self.status_message = None;
+        let follows = key.code == KeyCode::Char('p') && (ctrl || key.modifiers.is_empty());
+        if follows {
+            self.pick_label();
+        }
+        follows
     }
 
-    pub(super) fn pick_label(&mut self) {
-        let Some(board) = &mut self.board else { return };
-        let mut labels = board.labels();
-        let current = labels.iter().position(|l| Some(l) == board.label.as_ref());
-        labels.insert(0, ALL_LABELS.to_string());
-        board.picker = Some((labels, current.map_or(0, |i| i + 1)));
-        board.picks_label = true;
+    fn open_picker(&mut self, options: Vec<String>, selected: usize, picks: Pick) {
+        if let Some(board) = &mut self.board {
+            board.picker = Some((options, selected));
+            board.picks = picks;
+        }
+    }
+
+    fn pick_label(&mut self) {
+        let labels = self.labels.names().into_iter();
+        let labels: Vec<String> = labels
+            .filter(|label| self.sessions.iter().any(|s| self.labels.of(&s.id).contains(label)))
+            .map(str::to_string)
+            .collect();
+        if labels.is_empty() {
+            self.set_status("No session has a label. Ctrl-l in the list gives one".to_string());
+        } else {
+            self.open_picker(labels, 0, Pick::Label);
+        }
+    }
+
+    fn pick_label_profile(&mut self, label: String) {
+        match crate::profiles::claude_profiles() {
+            Ok(profiles) if profiles.is_empty() => {
+                self.set_status("No Claude profiles configured".to_string());
+            }
+            Ok(profiles) => {
+                let current = profiles.iter().position(|p| *p == self.board_profile);
+                self.open_picker(profiles, current.unwrap_or(0), Pick::LabelProfile(label));
+            }
+            Err(error) => self.set_status(error),
+        }
+    }
+
+    fn confirm_label_move(&mut self, label: String, profile: String) {
+        let plan = self.label_move(&label, &profile);
+        if plan.ready.is_empty() {
+            return self.set_status(match plan.left() {
+                left if left.is_empty() => format!("All #{label} are in {profile} already"),
+                left => format!("Nothing of #{label} can move now{left}"),
+            });
+        }
+        let options = vec![
+            format!("Move {}{}", plan.ready.len(), plan.left()),
+            "Cancel".to_string(),
+        ];
+        self.open_picker(options, 0, Pick::LabelMove { label, profile });
+    }
+
+    /// Sessions with a label that do not have the profile yet.
+    fn label_move(&self, label: &str, profile: &str) -> LabelMove {
+        let mut plan = LabelMove::default();
+        for session in self.sessions.iter().filter(|s| self.labels.of(&s.id).contains(&label)) {
+            let tag = self.session_profiles.get(&session.id).map(String::as_str);
+            let live = self.live_session(session);
+            if tag == Some(profile) && live.map_or(true, |live| live.profile() == tag) {
+                continue;
+            }
+            if session.agent == Agent::Codex {
+                plan.codex += 1;
+                continue;
+            }
+            let pane = self.pane_of(session).map(|index| &self.panes[index]);
+            let free = match (live, pane) {
+                (Some(live), pane) => {
+                    live.status == LiveStatus::Idle
+                        && (live.background || pane.is_some())
+                        && pane.map_or(true, |pane| pane.board_profile.is_none())
+                }
+                // Just starting, or asking something first.
+                (None, Some(pane)) => pane.ended.is_some(),
+                (None, None) => true,
+            };
+            if free {
+                plan.ready.push(session.clone());
+            } else {
+                plan.busy += 1;
+            }
+        }
+        plan
+    }
+
+    /// Give the sessions of a label another profile. Open ones are closed, as
+    /// they would stay with the old one.
+    fn move_label(&mut self, label: &str, profile: &str, claude_home: &Path) {
+        // Things may have changed while the question was open.
+        let plan = self.label_move(label, profile);
+        for session in &plan.ready {
+            if let Err(error) =
+                crate::router::save_session_profile(claude_home, &session.id, profile)
+            {
+                return self.set_status(format!("Profile not saved: {error}"));
+            }
+            self.session_profiles.insert(session.id.clone(), profile.to_string());
+            if self.live_session(session).is_some() || self.pane_of(session).is_some() {
+                self.close_session(session);
+            }
+        }
+        let left = match plan.left() {
+            left if left.is_empty() => left,
+            left => format!(". Not moved{}", left.replacen(',', ":", 1)),
+        };
+        self.set_status(format!("#{label}: {} moved to {profile}{left}", plan.ready.len()));
+        self.refresh_board();
     }
 
     fn picker_key(&mut self, code: KeyCode) {
-        let picks_label = self.board.as_ref().is_some_and(|b| b.picks_label);
+        let picks = self.board.as_ref().map_or(Pick::BoardProfile, |b| b.picks.clone());
         let Some((profiles, selected)) = self.board.as_mut().and_then(|b| b.picker.as_mut()) else {
             return;
         };
@@ -459,15 +602,17 @@ impl App {
             KeyCode::Down | KeyCode::Char('j') => {
                 *selected = (*selected + 1).min(profiles.len() - 1);
             }
-            KeyCode::Enter if picks_label => {
-                let label = (*selected > 0).then(|| profiles.swap_remove(*selected));
+            KeyCode::Enter if picks != Pick::BoardProfile => {
+                let go_ahead = *selected == 0;
+                let choice = profiles.swap_remove(*selected);
                 self.close_picker();
-                if let Some(board) = &mut self.board {
-                    board.label = label;
-                }
-                self.refresh_board();
-                if let Some(board) = &mut self.board {
-                    board.scroll_to_top();
+                match picks {
+                    Pick::Label => self.pick_label_profile(choice),
+                    Pick::LabelProfile(label) => self.confirm_label_move(label, choice),
+                    Pick::LabelMove { label, profile } if go_ahead => {
+                        self.move_label(&label, &profile, &get_claude_home());
+                    }
+                    _ => {}
                 }
             }
             KeyCode::Enter => {
@@ -573,7 +718,12 @@ impl App {
             return;
         };
         board.reload(&self.board_profile, self.open_sessions(), |card| {
-            self.card_profile(card).map(str::to_string)
+            if let Some(profile) = self.card_profile(card) {
+                card.owner = Some(profile.to_string());
+            }
+            if let Some(label) = card.session_id().and_then(|id| self.labels.given_to_card(id)) {
+                card.labels = Some(label.to_string()).filter(|l| !l.is_empty()).into_iter().collect();
+            }
         });
         self.follow_messages(&mut board, &get_claude_home());
         self.board = Some(board);
@@ -888,10 +1038,6 @@ pub(super) fn render(frame: &mut Frame, app: &mut App) {
             .clone()
             .fg(Color::Cyan)
             .bold(),
-        match &board.label {
-            Some(label) => format!("  #{label}").fg(board.config.label_color(label)).bold(),
-            None => "".into(),
-        },
         format!("  {} open", app.live.len()).into(),
         format!("  \u{25CF} {} working", count(LiveStatus::Working))
             .fg(live_color(LiveStatus::Working)),
@@ -908,8 +1054,13 @@ pub(super) fn render(frame: &mut Frame, app: &mut App) {
         super::view::render_chat(frame, app, chat);
     }
     if let Some((profiles, selected)) = &board.picker {
-        let title = if board.picks_label { " Label " } else { " Profile " };
-        render_picker(frame, title, profiles, *selected);
+        let title = match &board.picks {
+            Pick::BoardProfile => " Profile ".to_string(),
+            Pick::Label => " Move which label? ".to_string(),
+            Pick::LabelProfile(label) => format!(" Move #{label} to "),
+            Pick::LabelMove { label, profile } => format!(" #{label} to {profile} "),
+        };
+        render_picker(frame, &title, profiles, *selected);
     }
     app.board = Some(board);
 }
@@ -959,7 +1110,7 @@ fn render_columns(frame: &mut Frame, app: &App, board: &mut Board, area: Rect) {
                     .map(|label| (format!("#{label}"), Some(board.config.label_color(label))));
                 let profile = owner.map(|name| (name.to_string(), None));
                 let badges: Vec<_> = labels.chain(profile).collect();
-                let current = app.is_current(card) && board.has_label(card);
+                let current = app.is_current(card);
                 let lines = card_lines(card, &app.card_state(card), &badges, current, width);
                 let message = board.message(card).map(|m| message_excerpt(m, width));
                 let mut lines: Vec<Line> = lines
@@ -1067,7 +1218,7 @@ fn card_lines(
     lines
 }
 
-fn render_picker(frame: &mut Frame, title: &str, profiles: &[String], selected: usize) {
+pub(super) fn render_picker(frame: &mut Frame, title: &str, profiles: &[String], selected: usize) {
     let area = frame.area();
     let height = (profiles.len() as u16).saturating_add(2).min(area.height);
     let width = 44.min(area.width);
@@ -1097,9 +1248,6 @@ fn render_foot(frame: &mut Frame, app: &App, board: &Board, area: Rect) {
         if board.config.has_profiles() {
             keys.push_str("  Ctrl-p profile");
         }
-        if !board.labels().is_empty() {
-            keys.push_str("  Ctrl-l label");
-        }
         keys.push_str("  (all other keys go to the chat)");
         frame.render_widget(keys.dim(), area);
         return;
@@ -1125,8 +1273,8 @@ fn render_foot(frame: &mut Frame, app: &App, board: &Board, area: Rect) {
     if board.config.has_profiles() {
         keys.push_str("  Ctrl-p profile");
     }
-    if !board.labels().is_empty() {
-        keys.push_str("  Ctrl-l label");
+    if !app.labels.names().is_empty() {
+        keys.push_str("  Ctrl-l p move label");
     }
     frame.render_widget(keys.dim(), area);
 }
@@ -1368,7 +1516,68 @@ mod tests {
     }
 
     #[test]
-    fn labels_come_before_profiles() {
+    fn sessions_of_a_label_move_to_another_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app(dir.path());
+        app.labels = Default::default();
+        let ids = ["11111111", "22222222", "33333333", "44444444", "55555555", "66666666"];
+        for id in ids {
+            let mut session = session(&full(id), id);
+            if id == "66666666" {
+                session.agent = Agent::Codex;
+            }
+            app.sessions.push(session);
+        }
+        for id in &ids[..5] {
+            app.session_profiles.insert(full(id), "office".into());
+        }
+        // One has it already, one works, one is open in another terminal.
+        app.session_profiles.insert(full("22222222"), "home".into());
+        app.live.insert(full("33333333"), live(LiveStatus::Working));
+        app.live.insert(full("44444444"), live(LiveStatus::Idle));
+
+        let key = |c, modifiers| KeyEvent::new(KeyCode::Char(c), modifiers);
+        let ctrl = KeyModifiers::CONTROL;
+        assert!(app.is_label_sequence(key('l', ctrl)));
+        assert!(app.is_label_sequence(key('p', ctrl)) && !app.picking(), "no labels yet");
+        for id in ["11111111", "22222222", "33333333", "44444444", "66666666"] {
+            app.labels.given.insert(full(id), "acme".into());
+        }
+        app.labels.given.insert(full("55555555"), "other".into());
+
+        // Alone it does nothing, and the next key keeps its meaning.
+        assert!(app.is_label_sequence(key('l', ctrl)) && !app.picking());
+        assert!(!app.is_label_sequence(key('j', KeyModifiers::NONE)));
+        assert!(!app.is_label_sequence(key('p', ctrl)), "this is for the board's profile");
+        for modifiers in [KeyModifiers::NONE, ctrl] {
+            assert!(app.is_label_sequence(key('l', ctrl)));
+            assert!(app.is_label_sequence(key('p', modifiers)) && app.picking());
+            assert!(screen(&mut app, 120, 20).contains("Move which label?"));
+            press(&mut app, KeyCode::Esc);
+            assert!(!app.picking());
+        }
+
+        app.confirm_label_move("acme".into(), "home".into());
+        let shown = screen(&mut app, 120, 20);
+        assert!(shown.contains("#acme to home"), "{shown}");
+        assert!(shown.contains("Move 1, 2 busy, 1 Codex"), "{shown}");
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Enter);
+        assert!(!app.picking());
+        assert_eq!(app.session_profiles[&full("11111111")], "office", "cancelled");
+
+        app.move_label("acme", "home", dir.path());
+        let saved = crate::router::load_session_profiles(dir.path());
+        assert_eq!(saved, HashMap::from([(full("11111111"), "home".to_string())]));
+        let (status, _) = app.status_message.clone().unwrap();
+        assert_eq!(status, "#acme: 1 moved to home. Not moved: 2 busy, 1 Codex");
+        assert_eq!(app.session_profiles[&full("33333333")], "office");
+        app.confirm_label_move("acme".into(), "home".into());
+        assert!(!app.picking(), "nothing left that can move");
+    }
+
+    #[test]
+    fn cards_and_sessions_have_labels() {
         let card = parse_card("**Fix: it** [aaaaaaaa] #acme #büro-2: see [x]: y #z (12-22)");
         assert_eq!(card.labels, ["acme", "büro-2"]);
         assert_eq!((card.title.as_str(), card.id.as_str()), ("Fix: it", "aaaaaaaa"));
@@ -1378,52 +1587,28 @@ mod tests {
         let odd = "**A** [aaaaaaaa] acme: b";
         assert_eq!(parse_card(odd).title, odd);
 
-        let dir = tempfile::tempdir().unwrap();
-        let mut app = app(dir.path());
-        let key = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
-        assert!(!app.is_label_key(key('l')), "nothing to choose from");
-        let source = "## Active\n- **Own** [aaaaaaaa] #own: a\n- **Far** [bbbbbbbb] #acme: b\n\
-            - **Near** [cccccccc] #acme: c\n- **Plain** [none]: d\n";
-        fs::write(dir.path().join("board.md"), source).unwrap();
-        for (id, profile) in [("aaaaaaaa", "home"), ("bbbbbbbb", "office"), ("cccccccc", "home")] {
-            app.session_profiles.insert(full(id), profile.into());
-        }
-        app.board_profile = "home".into();
-        app.refresh_board();
-        let order = |app: &App| {
-            let cards = &app.board.as_ref().unwrap().columns[0].cards;
-            cards.iter().map(|c| c.title.clone()).collect::<Vec<_>>()
-        };
-        assert_eq!(order(&app), ["Own", "Near", "Plain", "Far"]);
-
-        assert!(app.is_label_key(key('l')));
-        app.pick_label();
-        assert!(screen(&mut app, 170, 40).contains(" Label "));
-        press(&mut app, KeyCode::Down);
-        press(&mut app, KeyCode::Enter);
-        // Its work in this profile, its work elsewhere, then the rest.
-        assert_eq!(order(&app), ["Near", "Far", "Own", "Plain"]);
-        assert_eq!(app.board_profile, "home");
-        let shown = screen(&mut app, 170, 40);
-        assert!(shown.contains("#acme") && shown.contains("Near  #acme "), "{shown}");
-        // Moving the work to another account keeps it together.
-        app.session_profiles.insert(full("bbbbbbbb"), "home".into());
-        app.refresh_board();
-        assert_eq!(order(&app), ["Far", "Near", "Own", "Plain"]);
-
-        // The configuration can name more labels, and their colors.
         let labels = r#"{"path": "/x", "labels": {"acme": "red", "zoo": "nope"}}"#;
         let config: BoardConfig = serde_json::from_str(labels).unwrap();
         assert_eq!(config.label_color("acme"), Color::Red);
         assert_eq!(config.label_color("zoo"), Color::Yellow);
-        app.board.as_mut().unwrap().config.labels = config.labels;
 
-        app.pick_label();
-        let picker = app.board.as_ref().unwrap().picker.clone().unwrap();
-        assert_eq!(picker, (vec!["all".into(), "acme".into(), "own".into(), "zoo".into()], 1));
-        press(&mut app, KeyCode::Up);
-        press(&mut app, KeyCode::Enter);
-        assert_eq!(app.board.as_ref().unwrap().label, None);
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app(dir.path());
+        let source = "## Active\n- **Own** [aaaaaaaa] #own: a\n- **Far** [bbbbbbbb] #acme: b\n\
+            - **Plain** [none] #zoo: d\n";
+        fs::write(dir.path().join("board.md"), source).unwrap();
+        app.labels.cards = card_labels(source);
+        assert_eq!(app.labels.cards.len(), 2, "without a session there is nothing to label");
+        assert_eq!(app.labels.of(&full("aaaaaaaa")), ["own"]);
+        // What the list says counts more than the card.
+        app.labels.given.insert(full("aaaaaaaa"), "client".into());
+        app.labels.given.insert(full("bbbbbbbb"), String::new());
+        assert_eq!(app.labels.of(&full("aaaaaaaa")), ["client"]);
+        assert!(app.labels.of(&full("bbbbbbbb")).is_empty());
+        app.refresh_board();
+        let shown = screen(&mut app, 170, 40);
+        assert!(shown.contains("#client") && shown.contains("#zoo"), "{shown}");
+        assert!(!shown.contains("#own") && !shown.contains("#acme"), "{shown}");
         for width in [1, 8, 12, 40] {
             screen(&mut app, width, 20);
         }

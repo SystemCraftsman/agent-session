@@ -64,6 +64,7 @@ pub fn handle_input(app: &mut App, key: KeyEvent) -> Action {
         Mode::NewSelectAgent => handle_new_agent_select(app, key),
         Mode::NewSelectProfile => handle_new_profile_select(app, key),
         Mode::ProfileSelect => handle_profile_select(app, key),
+        Mode::LabelSelect => handle_label_select(app, key),
         Mode::TitleEdit => handle_title_edit(app, key),
     }
 }
@@ -224,8 +225,8 @@ fn handle_browse(app: &mut App, key: KeyEvent) -> Action {
                 return Action::Continue;
             }
             // The archive view is read-only apart from restore: mutating actions
-            // (archive, new, title, move, fork, profile) are disabled there.
-            if ctrl && app.viewing_archived && matches!(c, 'a' | 'n' | 't' | 'v' | 'f' | 'p') {
+            // (archive, new, title, move, fork, profile, label) are disabled there.
+            if ctrl && app.viewing_archived && matches!(c, 'a' | 'n' | 't' | 'v' | 'f' | 'p' | 'l') {
                 return Action::Continue;
             }
 
@@ -271,6 +272,13 @@ fn handle_browse(app: &mut App, key: KeyEvent) -> Action {
             if ctrl && c == 'p' {
                 if let Some(idx) = current_selection_idx(app) {
                     app.start_profile(idx);
+                }
+                return Action::Continue;
+            }
+
+            if ctrl && c == 'l' {
+                if let Some(idx) = current_selection_idx(app) {
+                    app.start_label(idx);
                 }
                 return Action::Continue;
             }
@@ -853,6 +861,26 @@ fn handle_profile_select(app: &mut App, key: KeyEvent) -> Action {
         }
         _ => Action::Continue,
     }
+}
+
+/// Handle keys while the label picker is open.
+fn handle_label_select(app: &mut App, key: KeyEvent) -> Action {
+    match key.code {
+        KeyCode::Esc | KeyCode::Char('q') => app.close_label(),
+        KeyCode::Enter => app.apply_label(),
+        KeyCode::Down | KeyCode::Char('j') => {
+            if let Some(state) = &mut app.label_state {
+                state.selected = (state.selected + 1).min(state.options.len() - 1);
+            }
+        }
+        KeyCode::Up | KeyCode::Char('k') => {
+            if let Some(state) = &mut app.label_state {
+                state.selected = state.selected.saturating_sub(1);
+            }
+        }
+        _ => {}
+    }
+    Action::Continue
 }
 
 /// Claude's same-agent fork uses the selected shell launcher and profile.
