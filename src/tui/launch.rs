@@ -85,6 +85,12 @@ impl NewSessionLaunch {
     }
 
     fn try_save_profile(&self) -> Result<bool, String> {
+        self.identify().map(|id| id.is_some())
+    }
+
+    /// The session this launch created, once it shows up. Its profile is saved
+    /// on the way.
+    pub(super) fn identify(&self) -> Result<Option<String>, String> {
         let candidates: HashSet<String> = self
             .locations()
             .into_iter()
@@ -92,7 +98,7 @@ impl NewSessionLaunch {
             .map(|(id, _)| id)
             .collect();
         if candidates.is_empty() {
-            return Ok(false);
+            return Ok(None);
         }
         if candidates.len() != 1 {
             return Err(
@@ -103,7 +109,7 @@ impl NewSessionLaunch {
         let id = candidates.iter().next().unwrap();
         // Another browser may already have explicitly tagged this session.
         if crate::router::load_session_profiles(&self.home).contains_key(id) {
-            return Ok(true);
+            return Ok(Some(id.clone()));
         }
         match self.agent {
             Agent::Claude => crate::router::save_session_profile(&self.home, id, &self.profile),
@@ -113,7 +119,7 @@ impl NewSessionLaunch {
             }
         }
         .map_err(|error| error.to_string())?;
-        Ok(true)
+        Ok(Some(id.clone()))
     }
 }
 

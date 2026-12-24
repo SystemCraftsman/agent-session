@@ -39,18 +39,27 @@ pub struct LiveSession {
     pub status: LiveStatus,
     /// When the status last changed, in Unix milliseconds. 0 when unknown.
     pub since_ms: u64,
+    /// Runs in Claude Code's background service rather than in a terminal.
+    pub background: bool,
+    /// Config directory of the profile that runs it.
+    pub config_dir: PathBuf,
 }
 
 impl LiveSession {
     /// Status and how long it has lasted, such as `waiting 5m`.
     pub fn label(&self) -> String {
+        match self.lasted() {
+            Some(lasted) => format!("{} {lasted}", self.status.label()),
+            None => self.status.label().to_string(),
+        }
+    }
+
+    /// How long the status has lasted, such as `5m`.
+    pub fn lasted(&self) -> Option<String> {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_millis() as u64);
-        match elapsed(self.since_ms, now) {
-            Some(elapsed) => format!("{} {elapsed}", self.status.label()),
-            None => self.status.label().to_string(),
-        }
+        elapsed(self.since_ms, now)
     }
 }
 
@@ -108,7 +117,7 @@ pub fn read_live_sessions(config_dirs: &[PathBuf]) -> HashMap<String, LiveSessio
             if path.extension().and_then(|e| e.to_str()) != Some("json") {
                 continue;
             }
-            let Some((id, session)) = fs::read(&path).ok().and_then(|raw| parse_record(&raw))
+            let Some((id, session)) = fs::read(&path).ok().and_then(|raw| parse_record(&raw, dir))
             else {
                 continue;
             };
@@ -124,7 +133,7 @@ pub fn read_live_sessions(config_dirs: &[PathBuf]) -> HashMap<String, LiveSessio
     live
 }
 
-fn parse_record(raw: &[u8]) -> Option<(String, LiveSession)> {
+fn parse_record(raw: &[u8], config_dir: &Path) -> Option<(String, LiveSession)> {
     let record: Value = serde_json::from_slice(raw).ok()?;
     let id = record.get("sessionId")?.as_str()?.to_string();
     if !process_exists(record.get("pid")?.as_i64()?) {
@@ -140,7 +149,19 @@ fn parse_record(raw: &[u8]) -> Option<(String, LiveSession)> {
         .get("statusUpdatedAt")
         .and_then(Value::as_u64)
         .unwrap_or(0);
-    Some((id, LiveSession { status, since_ms }))
+    let background = matches!(
+        record.get("kind").and_then(Value::as_str),
+        Some("bg" | "background")
+    );
+    Some((
+        id,
+        LiveSession {
+            status,
+            since_ms,
+            background,
+            config_dir: config_dir.to_path_buf(),
+        },
+    ))
 }
 
 fn process_exists(pid: i64) -> bool {
@@ -178,7 +199,7 @@ mod tests {
         write(
             &two,
             "2.json",
-            &format!(r#"{{"pid":{pid},"sessionId":"b","status":"waiting","statusUpdatedAt":7}}"#),
+            &format!(r#"{{"pid":{pid},"sessionId":"b","kind":"bg","status":"waiting","statusUpdatedAt":7}}"#),
         );
         write(
             &two,
@@ -202,7 +223,7 @@ mod tests {
         fs::create_dir(home.path().join("unrelated")).unwrap();
 
         let dirs = config_dirs_in(home.path());
-        assert_eq!(dirs, vec![one, two]);
+        assert_eq!(dirs, vec![one, two.clone()]);
         let live = read_live_sessions(&dirs);
         let status = |id: &str| live.get(id).map(|l| l.status);
         assert_eq!(status("a"), Some(LiveStatus::Working));
@@ -210,6 +231,8 @@ mod tests {
         assert_eq!(status("c"), Some(LiveStatus::Idle));
         assert_eq!(status("d"), Some(LiveStatus::Unknown));
         assert_eq!(status("e"), Some(LiveStatus::Unknown));
+        assert!(live["b"].background && !live["a"].background);
+        assert_eq!(live["b"].config_dir, two);
         assert_eq!(live.len(), 5);
         assert_eq!(live["e"].label(), "unknown");
     }

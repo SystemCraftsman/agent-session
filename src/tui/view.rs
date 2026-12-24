@@ -71,6 +71,111 @@ fn live_summary(app: &App) -> String {
     }
 }
 
+/// Narrowest terminal that shows the list next to a conversation.
+const MIN_SPLIT_WIDTH: u16 = 100;
+/// List width below which rows drop everything but status, title and profile.
+const COMPACT_WIDTH: usize = 80;
+
+fn split_side(area: Rect) -> [Rect; 2] {
+    let width = (area.width * 3 / 10).clamp(32, 60);
+    Layout::horizontal([Constraint::Length(width), Constraint::Min(1)]).areas(area)
+}
+
+/// Render the active chat with its frame.
+fn render_chat(frame: &mut Frame, app: &mut App, area: Rect) {
+    let focused = app.chat_focused();
+    let live = app
+        .active_pane
+        .and_then(|i| app.panes.get(i))
+        .and_then(|pane| app.live_session(&pane.session))
+        .cloned();
+    let (live_tag, live_fg) = live_badge(live.as_ref());
+    let border = if focused {
+        app.theme.cursor_color
+    } else {
+        app.theme.text_dim
+    };
+    let Some(pane) = app.active_pane_mut() else {
+        return;
+    };
+    let mut block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(border))
+        .title(Line::from(vec![
+            Span::styled(format!(" {}", pane.title), Style::default().fg(border).bold()),
+            Span::styled(live_tag, Style::default().fg(live_fg)),
+            Span::raw(" "),
+        ]));
+    if let Some(success) = pane.ended {
+        let text = if success { "ended" } else { "ended with an error" };
+        block = block.title_bottom(Span::styled(
+            format!(" {text}, press a key to close "),
+            Style::default().fg(Color::Yellow),
+        ));
+    }
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    pane.term.render(frame, inner, focused);
+    app.chat_area = inner;
+}
+
+fn render_chat_status(frame: &mut Frame, app: &App, area: Rect) {
+    let dim = Style::default().fg(app.theme.text_dim);
+    let label = Style::default()
+        .fg(app.theme.status_label_fg)
+        .bg(app.theme.status_label_bg)
+        .bold();
+    let line = Line::from(vec![
+        Span::styled(" chat ", label),
+        Span::styled("  Ctrl-q back to the list", dim),
+        Span::styled("  (all other keys go to the chat)", dim),
+    ]);
+    let bar = Paragraph::new(line).style(Style::default().bg(app.theme.status_bar_bg));
+    frame.render_widget(bar, area);
+}
+
+/// One session in the narrow list: status, title and profile.
+fn compact_row(app: &App, session: &crate::session::Session, selected: bool, width: usize) -> Line<'static> {
+    let live = app.live_session(session);
+    let open_here = app.pane_of(session).is_some();
+    let dot = match live {
+        Some(live) => Span::styled("\u{25CF} ", Style::default().fg(live_color(live.status))),
+        // Codex reports no status, but we know what we run ourselves.
+        None if open_here => Span::styled("\u{25CF} ", Style::default().fg(Color::Gray)),
+        None => Span::raw("  "),
+    };
+    let cursor = if selected { "\u{27A4} " } else { "  " };
+    let (profile, profile_fg) = profile_badge(session, app.effective_session_profile(session));
+    let agent = match session.agent {
+        Agent::Claude => "",
+        Agent::Codex => " codex",
+    };
+    let right = live
+        .filter(|l| l.status == LiveStatus::Waiting || l.status == LiveStatus::Working)
+        .and_then(LiveSession::lasted)
+        .map_or_else(String::new, |lasted| format!(" {lasted}"));
+    let len = |s: &str| s.chars().count();
+    let fixed = 4 + len(&profile) + len(agent) + len(&right);
+    let title = truncate_str(&app.session_display_label(session), width.saturating_sub(fixed));
+    let pad = " ".repeat(width.saturating_sub(fixed + len(&title)));
+    let mut style = Style::default().fg(if selected { Color::White } else { app.theme.text });
+    if open_here {
+        style = style.bold();
+    }
+    Line::from(vec![
+        Span::styled(cursor, Style::default().fg(app.theme.cursor_color)),
+        dot,
+        Span::styled(title, style),
+        Span::styled(profile, Style::default().fg(profile_fg)),
+        Span::styled(agent, Style::default().fg(Color::Magenta)),
+        Span::raw(pad),
+        Span::styled(
+            right,
+            Style::default().fg(live.map_or(Color::Reset, |l| live_color(l.status))),
+        ),
+    ])
+}
+
 /// Render the full TUI frame.
 pub fn render(frame: &mut Frame, app: &mut App) {
     let area = frame.area();
@@ -78,18 +183,43 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     let in_conversation = app.mode == Mode::Conversation
         || app.mode == Mode::ConversationSearch
         || (app.mode == Mode::TitleEdit && app.conversation.is_some());
+    let in_chat = !in_conversation && app.active_pane.is_some();
+    // Next to a conversation or chat the list stays in view if there is room.
+    let side = (in_conversation || in_chat) && area.width >= MIN_SPLIT_WIDTH;
+    app.list_area = Rect::ZERO;
+    app.chat_area = Rect::ZERO;
+
     if in_conversation {
+        let area = if side {
+            let [list, rest] = split_side(area);
+            app.list_area = list;
+            render_session_list(frame, app, list);
+            rest
+        } else {
+            area
+        };
         render_conversation(frame, app, area);
         return;
     }
 
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Min(1), Constraint::Length(1)])
-        .split(area);
-
-    render_session_list(frame, app, chunks[0]);
-    render_status_bar(frame, app, chunks[1]);
+    let [body, status] =
+        Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(area);
+    if side {
+        let [list, chat] = split_side(body);
+        app.list_area = list;
+        render_session_list(frame, app, list);
+        render_chat(frame, app, chat);
+    } else if in_chat && app.focus_chat {
+        render_chat(frame, app, body);
+    } else {
+        app.list_area = body;
+        render_session_list(frame, app, body);
+    }
+    if app.chat_focused() {
+        render_chat_status(frame, app, status);
+    } else {
+        render_status_bar(frame, app, status);
+    }
 
     if app.mode == Mode::MoveSelectProject {
         render_move_picker(frame, app, area);
@@ -134,6 +264,15 @@ fn render_flat_session_list(frame: &mut Frame, app: &App, area: Rect) {
         let entry = &app.display_entries[i];
         let session = app.display_session(entry);
         let is_selected = i == app.selected;
+        if width < COMPACT_WIDTH {
+            let line = compact_row(app, session, is_selected, width);
+            lines.push(if is_selected {
+                line.patch_style(Style::default().bg(app.theme.selected_bg))
+            } else {
+                line
+            });
+            continue;
+        }
 
         let delta = Utc::now().signed_duration_since(session.timestamp);
         let time_ago = HumanTime::from(-delta).to_text_en(Accuracy::Rough, Tense::Past);
@@ -306,6 +445,15 @@ fn render_grouped_session_list(frame: &mut Frame, app: &App, area: Rect) {
             TreeRow::Session { display_idx, .. } => {
                 let entry = &app.display_entries[*display_idx];
                 let session = app.display_session(entry);
+                if width < COMPACT_WIDTH {
+                    let line = compact_row(app, session, is_selected, width);
+                    lines.push(if is_selected {
+                        line.patch_style(Style::default().bg(app.theme.selected_bg))
+                    } else {
+                        line
+                    });
+                    continue;
+                }
 
                 let delta = Utc::now().signed_duration_since(session.timestamp);
                 let time_ago = HumanTime::from(-delta).to_text_en(Accuracy::Rough, Tense::Past);
@@ -975,7 +1123,7 @@ fn render_conversation_status(frame: &mut Frame, app: &App, area: Rect) {
                 ),
                 Span::raw(" "),
                 Span::styled(
-                    "Space/b scroll  / search  t title  f fork  Enter resume  Esc back",
+                    "Space/b scroll  / search  t title  f fork  Enter resume  ^o resume in this terminal  Esc back",
                     dim,
                 ),
             ])
@@ -1499,6 +1647,12 @@ fn render_status_bar(frame: &mut Frame, app: &App, area: Rect) {
                     "Tab grouped view"
                 };
                 let mut spans: Vec<Span> = Vec::new();
+                if app.active_pane.is_some() {
+                    spans.push(Span::styled(
+                        " Ctrl-q to the chat ",
+                        Style::default().fg(app.theme.cursor_color).bold(),
+                    ));
+                }
                 if let Some(profile) = &app.profile_label {
                     spans.push(Span::styled(" claude profile: ", dim));
                     spans.push(Span::styled(
@@ -1548,6 +1702,9 @@ fn render_status_bar(frame: &mut Frame, app: &App, area: Rect) {
                         Span::raw("  "),
                         Span::styled("^p ", dim),
                         Span::styled("profile", dim),
+                        Span::raw("  "),
+                        Span::styled("^w ", dim),
+                        Span::styled("close", dim),
                         Span::raw("  "),
                         Span::styled("^r ", dim),
                         Span::styled("archived", dim),
@@ -1868,7 +2025,12 @@ mod tests {
             ("x", LiveStatus::Working),
         ] {
             app.live
-                .insert(id.into(), LiveSession { status, since_ms: 0 });
+                .insert(id.into(), LiveSession {
+                    status,
+                    since_ms: 0,
+                    background: false,
+                    config_dir: "/tmp".into(),
+                });
         }
         let screen = |app: &mut App, width: u16| {
             let backend = ratatui::backend::TestBackend::new(width, 10);

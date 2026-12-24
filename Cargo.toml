@@ -26,6 +26,8 @@ regex = "1"
 syntect = "5.3"
 syntect-tui = "3.0"
 termbg = "0.6"
+portable-pty = "0.9"
+vt100 = "0.18"
 
 [dev-dependencies]
 tempfile = "3"

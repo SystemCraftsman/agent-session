@@ -33,6 +33,18 @@ Start typing to filter instantly by project name, branch, or first message; no m
 
 Press Enter on a session to open the conversation viewer, which renders the full exchange with syntax-highlighted code blocks, tables, markdown headings, inline styling, and clickable URLs. Press `/` to search within a conversation and `n` / `N` to jump between matches.
 
+### Chats Next To The List
+
+Resuming a session opens it inside Agent Session, to the right of the list. The list stays live: it shows which sessions are working, which wait for an answer, and for how long. Open as many chats as you like and switch between them from the list; the others keep running.
+
+- **Claude** sessions run in Claude Code's background service, so they survive when Agent Session closes. Open it again to return to them. In a folder you have not trusted yet, Claude asks first and that session runs directly.
+- **Codex** sessions run directly and end with Agent Session, which warns before quitting.
+- Press `Ctrl-o` in the viewer to resume in the current terminal instead, leaving Agent Session.
+
+`Ctrl-q` moves between chat and list. `Ctrl-Right` and `Ctrl-Left` do too, unless macOS uses them to switch desktops. The chat receives every other key. `Ctrl-w` in the list closes the selected session and keeps its conversation.
+
+Live status is available for Claude sessions. It comes from records Claude Code keeps for running processes, an internal format that may change.
+
 ### Cross-Agent Transfer And Fork
 
 This is what sets Agent Session apart from a single-agent history viewer. From the fork picker you can clone any session into either agent. The conversation is reconstructed into a real, native session file that the target's own CLI can resume directly.
@@ -112,13 +124,15 @@ Action shortcuts use a `Ctrl` prefix so that plain typing always goes to the sea
 |---------------------|------------------------------------------------|
 | `Down` / `Up`       | Move the cursor                                |
 | Type any text       | Filter sessions (seamless search)              |
-| `Enter`             | Open the selected session's conversation       |
+| `Enter`             | Open the selected conversation, or its chat    |
 | `Tab`               | Toggle flat / grouped-by-project view          |
 | `Ctrl-t`            | Rename the selected session (custom title)     |
 | `Ctrl-n`            | Start a new session; choose agent and profile  |
 | `Ctrl-a`            | Archive the selected session                   |
 | `Ctrl-v`            | Move the session to another project            |
 | `Ctrl-f`            | Fork or transfer the session to another agent  |
+| `Ctrl-q`            | Move between the list and the open chat        |
+| `Ctrl-w`            | Close the selected running session             |
 | `Esc`               | Clear the filter, then quit                    |
 | `Ctrl-C`            | Quit                                           |
 
@@ -132,6 +146,8 @@ Action shortcuts use a `Ctrl` prefix so that plain typing always goes to the sea
 | `Down` / `Up`          | Scroll one line                 |
 | `/`                    | Search within the conversation  |
 | `n` / `N`              | Jump to next / previous match   |
+| `Enter`                | Resume next to the list         |
+| `Ctrl-o`               | Resume in this terminal instead |
 | `Esc`                  | Exit search, then the viewer    |
 
 ## How It Works

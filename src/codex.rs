@@ -63,6 +63,20 @@ pub(crate) fn discover_codex_session_locations(codex_home: &Path) -> Vec<(String
         .collect()
 }
 
+/// Load one live Codex session by ID.
+pub fn find_codex_session(codex_home: &Path, id: &str) -> Option<Session> {
+    let mut files = Vec::new();
+    collect_rollout_files(&codex_home.join("sessions"), &mut files);
+    files
+        .into_iter()
+        .filter(|path| {
+            path.file_name()
+                .is_some_and(|name| name.to_string_lossy().contains(id))
+        })
+        .find_map(|path| parse_rollout_file(&path))
+        .map(|(session, _)| session)
+}
+
 /// Model provider a Codex rollout was recorded with. Codex binds a thread to
 /// this provider permanently and refuses to resume it under another one, so
 /// the browser needs it to pick a compatible profile.

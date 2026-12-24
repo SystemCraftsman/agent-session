@@ -825,3 +825,35 @@ fn resuming_an_open_session_needs_a_second_enter() {
         None => std::env::remove_var("CLAUDE_CONFIG_DIR"),
     }
 }
+
+#[test]
+#[serial]
+fn native_fork_of_a_named_session_is_named_after_it() {
+    let _config = ProfileConfigGuard::new(r#"{"claude":{"profiles":{}}}"#);
+    let mut app = make_app(false);
+    let mut session = app
+        .sessions
+        .iter()
+        .find(|s| s.agent == Agent::Claude)
+        .unwrap()
+        .clone();
+    for (title, option, tab) in [
+        (Some("It's here"), " -n 'It'\\''s here (fork)'", "It's here (fork)"),
+        (None, "", ""),
+    ] {
+        session.custom_title = title.map(str::to_string);
+        app.fork_state = Some(ForkState {
+            session: session.clone(),
+            options: vec![Agent::Claude, Agent::Codex],
+            selected: 0,
+        });
+        app.mode = Mode::ForkSelectAgent;
+        match handle_input(&mut app, key(KeyCode::Enter)) {
+            Action::ForkSession { cmd, title } => {
+                assert!(cmd.ends_with(&format!("--fork-session{option}")), "{cmd}");
+                assert!(title.unwrap().contains(tab));
+            }
+            _ => panic!("expected a fork"),
+        }
+    }
+}

@@ -195,6 +195,14 @@ fn handle_browse(app: &mut App, key: KeyEvent) -> Action {
                 app.toggle_archived();
                 return Action::Continue;
             }
+            // Ctrl-w closes a running session, like closing its tab.
+            if ctrl && c == 'w' {
+                if let Some(idx) = current_selection_idx(app) {
+                    let session = app.display_session(&app.display_entries[idx]).clone();
+                    app.close_session(&session);
+                }
+                return Action::Continue;
+            }
             // Ctrl-u restores the selected session, but only in the archive view.
             if ctrl && c == 'u' {
                 if app.viewing_archived {
@@ -279,7 +287,9 @@ fn handle_browse(app: &mut App, key: KeyEvent) -> Action {
 }
 
 fn handle_conversation(app: &mut App, key: KeyEvent) -> Action {
-    if app.resume_confirmed && key.code != KeyCode::Enter {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let resumes = key.code == KeyCode::Enter || (ctrl && key.code == KeyCode::Char('o'));
+    if app.resume_confirmed && !resumes {
         app.resume_confirmed = false;
         return Action::Continue;
     }
@@ -400,62 +410,72 @@ fn handle_conversation(app: &mut App, key: KeyEvent) -> Action {
             app.mode = Mode::ConversationSearch;
             Action::Continue
         }
-        KeyCode::Enter => {
-            app.refresh_session_profiles();
-            // Resuming a session that already runs elsewhere would put two
-            // processes on one transcript, so ask for a second Enter.
-            if !app.resume_confirmed {
-                app.refresh_live();
-                let open = app
-                    .conversation
-                    .as_ref()
-                    .is_some_and(|conv| app.live_session(&conv.session).is_some());
-                if open {
-                    app.resume_confirmed = true;
-                    return Action::Continue;
-                }
-            }
-            if let Some(conv) = &app.conversation {
-                // Codex sessions resolve to a profile compatible with the
-                // provider they were recorded with; Claude uses its tag.
-                let profile = if conv.session.agent == crate::session::Agent::Codex {
-                    app.effective_session_profile(&conv.session)
-                } else {
-                    app.session_profiles.get(&conv.session.id).map(String::as_str)
-                };
-                let claude_profile = if conv.session.agent == crate::session::Agent::Claude {
-                    profile
-                } else {
-                    None
-                };
-                let launcher = match crate::router::claude_launcher(claude_profile) {
-                    Ok(launcher) => launcher,
-                    Err(error) => {
-                        app.set_status(error);
-                        return Action::Continue;
-                    }
-                };
-                let mut cmd = conv
-                    .session
-                    .resume_command_with_profiles(&launcher, profile);
-                if conv.session.agent == crate::session::Agent::Claude
-                    && crate::router::claude_remote_control(
-                        app.effective_session_profile(&conv.session),
-                    )
-                {
-                    cmd.push_str(&crate::session::remote_control_arg(
-                        conv.session.custom_title.as_deref(),
-                    ));
-                }
-                Action::CopyCommand {
-                    cmd,
-                    title: Some(app.session_terminal_title(&conv.session)),
-                }
-            } else {
-                Action::Continue
-            }
+        KeyCode::Enter => resume_conversation(app),
+        // Outside of Agent Session, taking over this terminal.
+        KeyCode::Char('o') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            app.open_in_terminal = true;
+            resume_conversation(app)
         }
         _ => Action::Continue,
+    }
+}
+
+/// Resume the session shown in the viewer.
+fn resume_conversation(app: &mut App) -> Action {
+    app.refresh_session_profiles();
+    // Resuming a session that already runs elsewhere would put two
+    // processes on one transcript, so ask for a second Enter.
+    if !app.resume_confirmed {
+        app.refresh_live();
+        let open = app
+            .conversation
+            .as_ref()
+            .is_some_and(|conv| app.live_session(&conv.session).is_some_and(|l| !l.background));
+        if open {
+            app.resume_confirmed = true;
+            return Action::Continue;
+        }
+    }
+    if let Some(conv) = &app.conversation {
+        // Codex sessions resolve to a profile compatible with the
+        // provider they were recorded with; Claude uses its tag.
+        let profile = if conv.session.agent == crate::session::Agent::Codex {
+            app.effective_session_profile(&conv.session)
+        } else {
+            app.session_profiles.get(&conv.session.id).map(String::as_str)
+        };
+        let claude_profile = if conv.session.agent == crate::session::Agent::Claude {
+            profile
+        } else {
+            None
+        };
+        let launcher = match crate::router::claude_launcher(claude_profile) {
+            Ok(launcher) => launcher,
+            Err(error) => {
+                app.set_status(error);
+                return Action::Continue;
+            }
+        };
+        let mut cmd = conv
+            .session
+            .resume_command_with_profiles(&launcher, profile);
+        if let Some(attach) = app.attach_command(&conv.session) {
+            cmd = attach;
+        } else if conv.session.agent == crate::session::Agent::Claude
+            && crate::router::claude_remote_control(
+                app.effective_session_profile(&conv.session),
+            )
+        {
+            cmd.push_str(&crate::session::remote_control_arg(
+                conv.session.custom_title.as_deref(),
+            ));
+        }
+        Action::CopyCommand {
+            cmd,
+            title: Some(app.session_terminal_title(&conv.session)),
+        }
+    } else {
+        Action::Continue
     }
 }
 
@@ -582,12 +602,17 @@ fn handle_fork_select(app: &mut App, key: KeyEvent) -> Action {
                     }
                 };
                 let mut cmd = claude_fork_command(&session, &launcher);
+                let title = fork_title(&session);
                 if crate::router::claude_remote_control(app.effective_session_profile(&session)) {
-                    cmd.push_str(&crate::session::remote_control_arg(None));
+                    cmd.push_str(&crate::session::remote_control_arg(title.as_deref()));
                 }
+                let fork = crate::session::Session {
+                    custom_title: title.or_else(|| session.custom_title.clone()),
+                    ..session.clone()
+                };
                 Action::ForkSession {
                     cmd,
-                    title: Some(app.session_terminal_title(&session)),
+                    title: Some(app.session_terminal_title(&fork)),
                 }
             } else {
                 // Reconstruct a native session for the target agent.
@@ -817,10 +842,22 @@ fn handle_profile_select(app: &mut App, key: KeyEvent) -> Action {
 /// Claude's same-agent fork uses the selected shell launcher and profile.
 fn claude_fork_command(session: &crate::session::Session, claude_launcher: &str) -> String {
     let cwd = session.cwd.replace('\'', "'\\''");
-    format!(
+    let mut cmd = format!(
         "cd '{}' && {} -r {} --fork-session",
         cwd, claude_launcher, session.id
-    )
+    );
+    if let Some(title) = fork_title(session) {
+        cmd.push_str(&format!(" -n '{}'", title.replace('\'', "'\\''")));
+    }
+    cmd
+}
+
+/// A named session's fork says so, to tell the two apart.
+fn fork_title(session: &crate::session::Session) -> Option<String> {
+    session
+        .custom_title
+        .as_ref()
+        .and_then(|_| crate::convert::labeled_title(session, "fork"))
 }
 
 fn handle_move_select(app: &mut App, key: KeyEvent) -> Action {

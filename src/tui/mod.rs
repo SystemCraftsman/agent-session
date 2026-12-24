@@ -1,7 +1,9 @@
 pub mod input;
 mod launch;
+mod panes;
 pub mod syntax;
 pub mod table;
+mod term;
 pub mod view;
 
 use std::collections::{HashMap, HashSet};
@@ -12,7 +14,7 @@ use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
-use crossterm::event::{self, Event};
+use crossterm::event;
 use crossterm::execute;
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
@@ -27,6 +29,8 @@ use crate::theme::Theme;
 
 use input::handle_input;
 use launch::{wait_for_agent, NewSessionLaunch};
+pub use panes::Pane;
+use panes::PaneRequest;
 
 /// TUI interaction mode.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -442,6 +446,21 @@ pub struct App {
     /// Running Claude sessions by ID. Codex has no live status.
     pub live: HashMap<String, crate::live::LiveSession>,
     last_live_refresh: Option<Instant>,
+    /// Chats running next to the list.
+    pub panes: Vec<Pane>,
+    pub active_pane: Option<usize>,
+    /// Keys go to the active chat rather than to the list.
+    pub focus_chat: bool,
+    /// Resume in this terminal, as a plain launch, instead of in a pane.
+    pub open_in_terminal: bool,
+    /// Where the last frame put the list and the chat, for the mouse.
+    pub list_area: Rect,
+    pub chat_area: Rect,
+    /// Sessions started here whose transcript does not exist yet.
+    awaiting: HashSet<String>,
+    pending_count: usize,
+    /// Warning shown last, which the same request may confirm.
+    confirming: Option<(String, Instant)>,
     /// The open conversation is running elsewhere and the user has been told,
     /// so the next Enter resumes it anyway.
     pub resume_confirmed: bool,
@@ -520,6 +539,15 @@ impl App {
             last_profile_refresh: Instant::now(),
             live: HashMap::new(),
             last_live_refresh: None,
+            panes: Vec::new(),
+            active_pane: None,
+            focus_chat: false,
+            open_in_terminal: false,
+            list_area: Rect::ZERO,
+            chat_area: Rect::ZERO,
+            awaiting: HashSet::new(),
+            pending_count: 0,
+            confirming: None,
             resume_confirmed: false,
             codex_profile_targets: crate::router::codex_profile_targets(
                 &crate::codex::get_codex_home(),
@@ -806,6 +834,7 @@ impl App {
         sessions.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
         self.codex_recorded_providers = recorded_codex_providers(&sessions);
         self.sessions = sessions;
+        self.list_pane_sessions();
         self.apply_filter();
     }
 
@@ -1487,6 +1516,7 @@ impl App {
             .session_profiles
             .get(&session.id)
             .map(String::as_str)
+            .or_else(|| self.starting_profile(session))
             .or_else(|| self.default_profile_for_agent(session.agent));
         if session.agent != crate::session::Agent::Codex {
             return tagged;
@@ -1725,6 +1755,7 @@ impl App {
         // while plainly browsing it.
         if self.mode == Mode::Browsing && !self.viewing_archived {
             self.add_new_live_sessions(claude_home);
+            self.load_awaited(claude_home);
         }
     }
 
@@ -1738,16 +1769,49 @@ impl App {
             .filter(|id| !known.contains(id.as_str()))
             .filter_map(|id| crate::discovery::find_session(claude_home, id))
             .collect();
+        let index = search::build_session_index(claude_home, &new);
+        Arc::make_mut(&mut self.session_index).extend(index);
+        self.add_sessions(new);
+    }
+
+    /// Append sessions to the list without moving the cursor.
+    fn add_sessions(&mut self, new: Vec<Session>) {
         if new.is_empty() {
             return;
         }
         let selected = self.selected_record();
-        let index = search::build_session_index(claude_home, &new);
-        Arc::make_mut(&mut self.session_index).extend(index);
         self.sessions.extend(new);
+        self.relist(selected);
+    }
+
+    fn relist(&mut self, selected: Option<SelectedRecord>) {
         self.filtered_indices = filter_sessions(&self.sessions, &self.filter_query);
         self.rebuild_display_entries();
         self.reselect(selected);
+        self.selected = self.selected.min(self.visible_row_count().saturating_sub(1));
+    }
+
+    fn replace_listed(&mut self, old: &Session, new: Session) {
+        let selected = match self.selected_record() {
+            Some(SelectedRecord::Session(s)) if same_session_record(&s, old) => {
+                Some(SelectedRecord::Session(new.clone()))
+            }
+            other => other,
+        };
+        if let Some(listed) = self
+            .sessions
+            .iter_mut()
+            .find(|s| same_session_record(s, old))
+        {
+            *listed = new;
+            self.relist(selected);
+        }
+    }
+
+    fn remove_listed(&mut self, session: &Session) {
+        let selected = self.selected_record();
+        self.sessions.retain(|s| !same_session_record(s, session));
+        self.relist(selected);
     }
 
     /// What the cursor is on, independent of list positions.
@@ -1813,6 +1877,71 @@ impl App {
     }
 }
 
+/// Redraw interval while nothing happens.
+const IDLE_REDRAW: Duration = Duration::from_millis(100);
+
+/// Terminal features needed only while a chat is open. Without one the mouse
+/// stays with the terminal, for selecting text as usual.
+#[derive(Default)]
+struct ChatModes {
+    on: bool,
+    keyboard: Option<bool>,
+}
+
+impl ChatModes {
+    fn sync(&mut self, on: bool) {
+        use crossterm::event::{
+            EnableBracketedPaste, EnableMouseCapture, KeyboardEnhancementFlags,
+            PushKeyboardEnhancementFlags,
+        };
+        if on == self.on {
+            return;
+        }
+        self.on = on;
+        if !on {
+            Self::reset();
+            return;
+        }
+        let _ = execute!(stdout(), EnableBracketedPaste, EnableMouseCapture);
+        // Lets us tell Shift+Enter from Enter where the terminal can.
+        let supported = *self.keyboard.get_or_insert_with(|| {
+            crossterm::terminal::supports_keyboard_enhancement().unwrap_or(false)
+        });
+        if supported {
+            let _ = execute!(
+                stdout(),
+                PushKeyboardEnhancementFlags(
+                    KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+                )
+            );
+        }
+    }
+
+    fn reset() {
+        use crossterm::event::{
+            DisableBracketedPaste, DisableMouseCapture, PopKeyboardEnhancementFlags,
+        };
+        let _ = execute!(
+            stdout(),
+            PopKeyboardEnhancementFlags,
+            DisableMouseCapture,
+            DisableBracketedPaste
+        );
+    }
+}
+
+/// Pass bells, notifications and copied text of all chats to our terminal.
+fn forward_to_terminal(app: &App) {
+    use std::io::Write;
+    for pane in &app.panes {
+        let bytes = pane.term.take_forward();
+        if !bytes.is_empty() {
+            let mut out = stdout();
+            let _ = out.write_all(&bytes).and_then(|()| out.flush());
+        }
+    }
+}
+
 /// How often running sessions are reread.
 const LIVE_REFRESH: Duration = Duration::from_secs(2);
 
@@ -1848,6 +1977,7 @@ pub fn run(
     let original_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |panic_info| {
         let _ = disable_raw_mode();
+        ChatModes::reset();
         let _ = execute!(stdout(), LeaveAlternateScreen);
         original_hook(panic_info);
     }));
@@ -1864,9 +1994,32 @@ pub fn run(
     let mut deferred_command: Option<(String, Option<String>)> = None;
     let mut launch_warning: Option<String> = None;
     let mut new_session_launch: Option<NewSessionLaunch> = None;
+    let mut chat_modes = ChatModes::default();
+    let mut last_draw = Instant::now();
+    let mut stale = true;
+    let mut shown_tab: Option<String> = None;
 
     loop {
         app.tick_status();
+        // Pickers hold list positions, so leave the list alone under them.
+        if matches!(
+            app.mode,
+            Mode::Browsing | Mode::Conversation | Mode::ConversationSearch
+        ) {
+            app.tick_panes();
+        }
+        chat_modes.sync(!app.panes.is_empty());
+        forward_to_terminal(&app);
+        // Name the terminal tab after the chat in it.
+        let tab = app
+            .active_pane
+            .and_then(|i| app.panes.get(i))
+            .map(|pane| pane.title.clone());
+        if tab != shown_tab {
+            let title = tab.as_deref().unwrap_or("Agent Session");
+            let _ = execute!(std::io::stdout(), crossterm::terminal::SetTitle(title));
+            shown_tab = tab;
+        }
 
         if app.content_search_state == ContentSearchState::Searching {
             app.poll_content_search();
@@ -1876,18 +2029,40 @@ pub fn run(
             app.check_debounce();
         }
 
-        terminal.draw(|frame| {
-            let height = frame.area().height.saturating_sub(2) as usize;
-            app.ensure_visible(height);
-            view::render(frame, &mut app);
-        })?;
+        // A chat redraws as soon as it has output. Everything else keeps the
+        // slower pace of the clock.
+        stale |= last_draw.elapsed() >= IDLE_REDRAW
+            || app
+                .active_pane_mut()
+                .is_some_and(|pane| pane.term.take_dirty());
+        // Work off bursts of events, such as mouse movement, before drawing.
+        let burst = last_draw.elapsed() < Duration::from_millis(40) && event::poll(Duration::ZERO)?;
+        if stale && !burst {
+            terminal.draw(|frame| {
+                // The status bar and two borders take three lines.
+                let height = frame.area().height.saturating_sub(3) as usize;
+                app.ensure_visible(height);
+                view::render(frame, &mut app);
+            })?;
+            last_draw = Instant::now();
+            stale = false;
+        }
 
-        if event::poll(Duration::from_millis(100))? {
-            if let Event::Key(key) = event::read()? {
-                match handle_input(&mut app, key) {
-                    Action::Quit => break,
+        let wait = if app.active_pane.is_some() {
+            Duration::from_millis(10)
+        } else {
+            IDLE_REDRAW
+        };
+        if event::poll(wait)? {
+            stale = true;
+            if let Some(key) = app.take_event(event::read()?) {
+                let action = handle_input(&mut app, key);
+                let external = std::mem::take(&mut app.open_in_terminal);
+                match action {
+                    Action::Quit if app.may_quit() => break,
+                    Action::Quit => {}
                     Action::EnterConversation(idx) => {
-                        app.enter_conversation(idx);
+                        app.open_entry(idx);
                     }
                     Action::NewSession {
                         cmd,
@@ -1896,6 +2071,7 @@ pub fn run(
                         profile,
                         cwd,
                     } => {
+                        let new_profile = profile.clone();
                         if let Some(profile) = profile {
                             let home = match agent {
                                 crate::session::Agent::Claude => get_claude_home(),
@@ -1904,25 +2080,62 @@ pub fn run(
                             new_session_launch =
                                 Some(NewSessionLaunch::new(agent, profile, cwd, home));
                         }
-                        deferred_command = Some((cmd, title));
-                        break;
+                        let request = PaneRequest {
+                            cmd,
+                            title,
+                            session: None,
+                            agent,
+                            profile: new_profile,
+                            launch: new_session_launch.take(),
+                        };
+                        app.open_or_report(request);
                     }
-                    Action::CopyCommand { cmd, title } | Action::ForkSession { cmd, title } => {
+                    Action::CopyCommand { cmd, title } => {
                         new_session_launch = NewSessionLaunch::from_codex_command(
                             &cmd,
                             crate::codex::get_codex_home(),
                         );
-                        deferred_command = Some((cmd, title));
-                        break;
+                        if external {
+                            deferred_command = Some((cmd, title));
+                            break;
+                        }
+                        let Some(session) = app.conversation.as_ref().map(|c| c.session.clone())
+                        else {
+                            continue;
+                        };
+                        let request = PaneRequest {
+                            cmd,
+                            title,
+                            agent: session.agent,
+                            session: Some(session),
+                            profile: None,
+                            launch: new_session_launch.take(),
+                        };
+                        app.open_or_report(request);
+                    }
+                    // Only Claude forks natively, into a session it names itself.
+                    Action::ForkSession { cmd, title } => {
+                        let profile = app.fork_profile(&cmd);
+                        let request = PaneRequest {
+                            cmd,
+                            title,
+                            session: None,
+                            agent: crate::session::Agent::Claude,
+                            profile,
+                            launch: None,
+                        };
+                        app.open_or_report(request);
                     }
                     Action::CloneSession {
                         cmd,
                         title,
                         warning,
                     } => {
+                        app.open_clone(cmd, title);
                         launch_warning = warning;
-                        deferred_command = Some((cmd, title));
-                        break;
+                        if let Some(warning) = launch_warning.take() {
+                            app.set_status(warning);
+                        }
                     }
                     Action::ArchiveSession(display_idx) => match app.archive_session(display_idx) {
                         Ok(label) => {
@@ -1959,9 +2172,19 @@ pub fn run(
         }
     }
 
+    chat_modes.sync(false);
     disable_raw_mode()?;
     execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
     terminal.show_cursor()?;
+    let background = app.background_panes();
+    drop(app);
+    if background > 0 {
+        println!(
+            "{background} Claude session{} still open in the background. \
+             Open agent-session again to return.",
+            if background == 1 { " is" } else { "s are" }
+        );
+    }
 
     if let Some((cmd, title)) = deferred_command {
         use std::process::Command;
