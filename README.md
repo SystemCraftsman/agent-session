@@ -51,14 +51,14 @@ Live status is available for Claude sessions. It comes from records Claude Code 
 
 ```markdown
 ## Active
-- **Fix the login page** [1a2b3c4d]: waiting for the design (01-31)
+- **Fix the login page** [1a2b3c4d] #client: waiting for the design (01-31)
 - **Plan the release** [no session yet]: starts next week
 
 ## Done
 - **Upgrade the database** [5e6f7a8b]: finished without problems (01-20)
 ```
 
-The brackets hold a session ID or its first 8 characters. The date is optional. Text in parentheses after a column name is not shown, and neither are columns without cards.
+The brackets hold a session ID or its first 8 characters. `#client` is a label. Labels and the date are optional. Text in parentheses after a column name is not shown, and neither are columns without cards.
 
 Cards can also show the last message of their session under the note, with who wrote it and when. This is off until you list the profiles it applies to in `messages`. If the board has a chat, only sessions of the profile it is set to show theirs. Sessions of other profiles, and sessions whose profile is not known for certain, show only their title, status, and date.
 
@@ -67,6 +67,8 @@ Cards can also show the last message of their session under the note, with who w
 The board can keep a Claude chat below its columns, for instance with an agent that maintains the file and passes work on to your other sessions. `Ctrl-q` moves between cards and chat. The chat belongs to a folder: the session running there opens, otherwise the latest one, otherwise a new one. Claude sessions can message only running sessions of their own profile, so every profile has a separate chat.
 
 With a chat or `paths` configured, cards carry a badge with the profile of their session, and the board is set to one profile. Its cards stand out at the top of each column, those of other profiles are dimmed below them. `Ctrl-p` switches the profile from cards and chat alike, and with it the highlighted cards, the last messages, and the chat. Cards whose profile is not known have no badge and are never dimmed.
+
+Labels tell what a card is about, whichever profile runs its session, and stay when you move work to another account. `Ctrl-l` chooses one: its cards go first, those of the current profile stand out, and those still running elsewhere follow below them.
 
 Point to the file in `~/.config/agent-session/config.json`:
 
@@ -78,12 +80,13 @@ Point to the file in `~/.config/agent-session/config.json`:
     "ignore": ["Planner"],
     "messages": ["primary"],
     "chat": { "dir": "~/agents/planner", "profile": "primary", "title": "Planner" },
-    "colors": { "Active": "green", "secondary": "red" }
+    "labels": { "client": "red", "private": "green" },
+    "colors": { "Active": "green" }
   }
 }
 ```
 
-Only `path` is required. `paths` lets a profile keep its cards in another file, for instance `"paths": { "secondary": "~/notes/board-secondary.md" }`. All files show as one board, and columns of the same name are joined. `done` names the column to hide until you press `b`, `ignore` lists titles or IDs of sessions that need no card, `messages` lists the profiles whose sessions show their last message, `chat` names the folder of the chat, with the profile to start with and the title for new sessions there, and `colors` sets the colors of columns and of profile badges, by name (`red`, `lightblue`) or as `#rrggbb`.
+Only `path` is required. `paths` lets a profile keep its cards in another file, for instance `"paths": { "secondary": "~/notes/board-secondary.md" }`. All files show as one board, and columns of the same name are joined. `done` names the column to hide until you press `b`, `ignore` lists titles or IDs of sessions that need no card, `messages` lists the profiles whose sessions show their last message, `chat` names the folder of the chat, with the profile to start with and the title for new sessions there, `labels` names your labels with their colors, and `colors` sets column colors. Colors are names (`red`, `lightblue`) or `#rrggbb`.
 
 ### Cross-Agent Transfer And Fork
 

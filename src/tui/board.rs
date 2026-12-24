@@ -3,9 +3,9 @@
 //!
 //! ```text
 //! ## Column (an optional note)
-//! - **Title** [session ID or its first 8 characters]: text (MM-DD)
+//! - **Title** [session ID or its first 8 characters] #label: text (MM-DD)
 //! ```
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -23,6 +23,7 @@ use crate::live::{LiveSession, LiveStatus};
 use crate::profiles::BoardConfig;
 use crate::session::{Agent, Session};
 
+const ALL_LABELS: &str = "all";
 const MIN_COLUMN_WIDTH: u16 = 34;
 /// Lower than this, the board and its chat take turns.
 const MIN_CHAT_HEIGHT: u16 = 26;
@@ -40,6 +41,8 @@ struct Card {
     id: String,
     text: String,
     date: String,
+    /// What the work belongs to, whichever profile runs it.
+    labels: Vec<String>,
     /// The profile it belongs to, if known.
     owner: Option<String>,
 }
@@ -69,8 +72,11 @@ pub struct Board {
     show_done: bool,
     col: usize,
     rows: Vec<ListState>,
-    /// Profiles to choose from for the chat, and the one under the cursor.
+    /// Label whose cards go first, if one was chosen.
+    label: Option<String>,
+    /// Profiles or labels to choose from, and the one under the cursor.
     picker: Option<(Vec<String>, usize)>,
+    picks_label: bool,
     /// Transcripts being followed, by session ID.
     tails: HashMap<String, Tail>,
 }
@@ -100,15 +106,17 @@ fn parse_card(item: &str) -> Card {
         .strip_prefix("**")
         .and_then(|rest| rest.split_once("** ["))
         .and_then(|(title, rest)| {
-            let (id, text) = rest.split_once("]:")?;
-            Some((title, id, text.trim()))
+            let (id, rest) = rest.split_once(']')?;
+            let (labels, text) = rest.split_once(':')?;
+            Some((title, id, parse_labels(labels)?, text.trim()))
         });
-    let Some((title, id, text)) = parsed else {
+    let Some((title, id, labels, text)) = parsed else {
         return Card {
             title: item.to_string(),
             id: String::new(),
             text: String::new(),
             date: String::new(),
+            labels: Vec::new(),
             owner: None,
         };
     };
@@ -125,8 +133,20 @@ fn parse_card(item: &str) -> Card {
         id: id.to_string(),
         text: text.replace('`', ""),
         date,
+        labels,
         owner: None,
     }
+}
+
+/// `#one #two`. Nothing else may stand between the ID and the colon.
+fn parse_labels(text: &str) -> Option<Vec<String>> {
+    let valid = |c: char| c.is_alphanumeric() || matches!(c, '-' | '_');
+    text.split_whitespace()
+        .map(|word| {
+            let label = word.strip_prefix('#')?;
+            (!label.is_empty() && label.chars().all(valid)).then(|| label.to_string())
+        })
+        .collect()
 }
 
 fn is_date(text: &str) -> bool {
@@ -144,14 +164,17 @@ impl Board {
             show_done: false,
             col: 0,
             rows: Vec::new(),
+            label: None,
             picker: None,
+            picks_label: false,
             tails: HashMap::new(),
         }
     }
 
     /// Reread the files. `open` lists the open sessions as ID and card, for the
     /// ones the board does not mention. `owner` tells the profile of a card.
-    /// Cards of `profile` go first, otherwise the order of the files stays.
+    /// Cards with the chosen label go first, among them those of `profile`.
+    /// Otherwise the order of the files stays.
     fn reload(
         &mut self,
         profile: &str,
@@ -227,16 +250,31 @@ impl Board {
                 done: false,
             });
         }
-        if !profile.is_empty() {
-            for column in &mut columns {
-                column.cards.sort_by_key(|card| match &card.owner {
+        for column in &mut columns {
+            column.cards.sort_by_key(|card| {
+                let rank = match &card.owner {
+                    _ if profile.is_empty() => 0,
                     Some(owner) if owner == profile => 0,
                     None => 1,
                     Some(_) => 2,
-                });
-            }
+                };
+                (!self.has_label(card), rank)
+            });
         }
         self.keep_card(|board| board.columns = columns);
+    }
+
+    /// Whether a card has the chosen label. Without a choice, all do.
+    fn has_label(&self, card: &Card) -> bool {
+        self.label.as_ref().map_or(true, |label| card.labels.contains(label))
+    }
+
+    /// Labels from the configuration and any others on cards.
+    fn labels(&self) -> Vec<String> {
+        let cards = self.columns.iter().flat_map(|c| &c.cards);
+        let configured = self.config.labels.keys();
+        let labels: BTreeSet<&String> = cards.flat_map(|c| &c.labels).chain(configured).collect();
+        labels.into_iter().cloned().collect()
     }
 
     /// Show every column from its first card.
@@ -364,7 +402,7 @@ impl App {
     /// Offer the profiles for the chat. Claude reaches only sessions of its own
     /// profile, so each profile gets a chat of its own.
     /// While the picker is open it gets the keys, even if the chat had them.
-    pub(super) fn picking_profile(&self) -> bool {
+    pub(super) fn picking(&self) -> bool {
         self.mode == Mode::Board && self.board.as_ref().is_some_and(|b| b.picker.is_some())
     }
 
@@ -372,7 +410,7 @@ impl App {
         key.code == KeyCode::Char('p')
             && key.modifiers == KeyModifiers::CONTROL
             && self.mode == Mode::Board
-            && !self.picking_profile()
+            && !self.picking()
             && self.board.as_ref().is_some_and(|b| b.config.has_profiles())
     }
 
@@ -389,10 +427,30 @@ impl App {
         } else {
             let current = profiles.iter().position(|p| *p == self.board_profile);
             board.picker = Some((profiles, current.unwrap_or(0)));
+            board.picks_label = false;
         }
     }
 
+    /// Like the profile, the label can be chosen from the chat too.
+    pub(super) fn is_label_key(&self, key: KeyEvent) -> bool {
+        key.code == KeyCode::Char('l')
+            && key.modifiers == KeyModifiers::CONTROL
+            && self.mode == Mode::Board
+            && !self.picking()
+            && self.board.as_ref().is_some_and(|b| !b.labels().is_empty())
+    }
+
+    pub(super) fn pick_label(&mut self) {
+        let Some(board) = &mut self.board else { return };
+        let mut labels = board.labels();
+        let current = labels.iter().position(|l| Some(l) == board.label.as_ref());
+        labels.insert(0, ALL_LABELS.to_string());
+        board.picker = Some((labels, current.map_or(0, |i| i + 1)));
+        board.picks_label = true;
+    }
+
     fn picker_key(&mut self, code: KeyCode) {
+        let picks_label = self.board.as_ref().is_some_and(|b| b.picks_label);
         let Some((profiles, selected)) = self.board.as_mut().and_then(|b| b.picker.as_mut()) else {
             return;
         };
@@ -400,6 +458,17 @@ impl App {
             KeyCode::Up | KeyCode::Char('k') => *selected = selected.saturating_sub(1),
             KeyCode::Down | KeyCode::Char('j') => {
                 *selected = (*selected + 1).min(profiles.len() - 1);
+            }
+            KeyCode::Enter if picks_label => {
+                let label = (*selected > 0).then(|| profiles.swap_remove(*selected));
+                self.close_picker();
+                if let Some(board) = &mut self.board {
+                    board.label = label;
+                }
+                self.refresh_board();
+                if let Some(board) = &mut self.board {
+                    board.scroll_to_top();
+                }
             }
             KeyCode::Enter => {
                 self.board_profile = profiles.swap_remove(*selected);
@@ -610,6 +679,7 @@ impl App {
                     id: s.id.clone(),
                     text: s.project_name.clone(),
                     date: String::new(),
+                    labels: Vec::new(),
                     owner: None,
                 };
                 (s.id.clone(), card)
@@ -623,6 +693,7 @@ impl App {
                 id: id.clone(),
                 text: String::new(),
                 date: String::new(),
+                labels: Vec::new(),
                 owner: None,
             });
         }
@@ -815,8 +886,12 @@ pub(super) fn render(frame: &mut Frame, app: &mut App) {
         " Board ".bold(),
         app.board_profile
             .clone()
-            .fg(board.config.color(&app.board_profile).unwrap_or(Color::Cyan))
+            .fg(Color::Cyan)
             .bold(),
+        match &board.label {
+            Some(label) => format!("  #{label}").fg(board.config.label_color(label)).bold(),
+            None => "".into(),
+        },
         format!("  {} open", app.live.len()).into(),
         format!("  \u{25CF} {} working", count(LiveStatus::Working))
             .fg(live_color(LiveStatus::Working)),
@@ -833,7 +908,8 @@ pub(super) fn render(frame: &mut Frame, app: &mut App) {
         super::view::render_chat(frame, app, chat);
     }
     if let Some((profiles, selected)) = &board.picker {
-        render_picker(frame, profiles, *selected);
+        let title = if board.picks_label { " Label " } else { " Profile " };
+        render_picker(frame, title, profiles, *selected);
     }
     app.board = Some(board);
 }
@@ -877,9 +953,14 @@ fn render_columns(frame: &mut Frame, app: &App, board: &mut Board, area: Rect) {
             .iter()
             .map(|card| {
                 let owner = card.owner.as_deref().filter(|_| board.config.has_profiles());
-                let badge = owner.map(|name| (name, board.config.color(name)));
-                let current = app.is_current(card);
-                let lines = card_lines(card, &app.card_state(card), badge, current, width);
+                let labels = card
+                    .labels
+                    .iter()
+                    .map(|label| (format!("#{label}"), Some(board.config.label_color(label))));
+                let profile = owner.map(|name| (name.to_string(), None));
+                let badges: Vec<_> = labels.chain(profile).collect();
+                let current = app.is_current(card) && board.has_label(card);
+                let lines = card_lines(card, &app.card_state(card), &badges, current, width);
                 let message = board.message(card).map(|m| message_excerpt(m, width));
                 let mut lines: Vec<Line> = lines
                     .into_iter()
@@ -933,7 +1014,7 @@ fn text_on(color: Color) -> Color {
 fn card_lines(
     card: &Card,
     state: &CardState,
-    badge: Option<(&str, Option<Color>)>,
+    badges: &[(String, Option<Color>)],
     current: bool,
     width: usize,
 ) -> Vec<Line<'static>> {
@@ -948,9 +1029,10 @@ fn card_lines(
         .into_iter()
         .map(|line| Line::styled(line, title))
         .collect();
-    if let Some((profile, color)) = badge {
-        // Dimmed cards keep the color of their profile, without the block.
-        let style = match (current, color) {
+    let mut below = Vec::new();
+    for (name, color) in badges {
+        // Dimmed cards keep the color of their labels, without the block.
+        let style = match (current, *color) {
             (true, color) => {
                 let color = color.unwrap_or(Color::Cyan);
                 Style::new().fg(text_on(color)).bg(color)
@@ -958,15 +1040,23 @@ fn card_lines(
             (false, Some(color)) => Style::new().fg(color),
             (false, None) => Style::new().fg(Color::Black).bg(Color::DarkGray),
         };
-        let badge = Span::styled(format!(" {profile} "), style);
+        let badge = Span::styled(format!(" {name} "), style);
         // Next to the title, or below it where there is no room.
         match lines.last_mut() {
-            Some(line) if line.width() + 1 + badge.width() <= width => {
+            Some(line) if below.is_empty() && line.width() + 1 + badge.width() <= width => {
                 line.push_span(" ");
                 line.push_span(badge);
             }
-            _ => lines.push(badge.into()),
+            _ => {
+                if !below.is_empty() {
+                    below.push(" ".into());
+                }
+                below.push(badge);
+            }
         }
+    }
+    if !below.is_empty() {
+        lines.push(Line::from(below));
     }
     lines.push(Line::from(vec![
         Span::styled(format!("{dot} {}", state.label), status.fg(state.color)),
@@ -977,7 +1067,7 @@ fn card_lines(
     lines
 }
 
-fn render_picker(frame: &mut Frame, profiles: &[String], selected: usize) {
+fn render_picker(frame: &mut Frame, title: &str, profiles: &[String], selected: usize) {
     let area = frame.area();
     let height = (profiles.len() as u16).saturating_add(2).min(area.height);
     let width = 44.min(area.width);
@@ -989,7 +1079,7 @@ fn render_picker(frame: &mut Frame, profiles: &[String], selected: usize) {
     };
     let items = profiles.iter().map(|p| ListItem::new(p.as_str()));
     let list = List::new(items)
-        .block(Block::bordered().title(" Profile ".bold()))
+        .block(Block::bordered().title(title.bold()))
         .highlight_symbol("\u{27A4} ")
         .highlight_style(Style::new().bold());
     let mut state = ListState::default().with_selected(Some(selected));
@@ -1006,6 +1096,9 @@ fn render_foot(frame: &mut Frame, app: &App, board: &Board, area: Rect) {
         let mut keys = String::from(" Ctrl-q back to the board");
         if board.config.has_profiles() {
             keys.push_str("  Ctrl-p profile");
+        }
+        if !board.labels().is_empty() {
+            keys.push_str("  Ctrl-l label");
         }
         keys.push_str("  (all other keys go to the chat)");
         frame.render_widget(keys.dim(), area);
@@ -1031,6 +1124,9 @@ fn render_foot(frame: &mut Frame, app: &App, board: &Board, area: Rect) {
     }
     if board.config.has_profiles() {
         keys.push_str("  Ctrl-p profile");
+    }
+    if !board.labels().is_empty() {
+        keys.push_str("  Ctrl-l label");
     }
     frame.render_widget(keys.dim(), area);
 }
@@ -1257,22 +1353,80 @@ mod tests {
             owner: None,
             ..parse_card("**A rather long title** [aaaaaaaa]: note")
         };
-        let lines = |width| card_lines(&card, &CardState::closed("closed"), Some(("home", None)), true, width);
+        let lines = |width| card_lines(&card, &CardState::closed("closed"), &[("home".into(), None)], true, width);
         assert_eq!(lines(40)[0].to_string(), "A rather long title  home ");
         assert_eq!(lines(22)[1].to_string(), " home ");
 
-        // Its color can be chosen, and shows on dimmed cards too.
+        // Labels have a color, which shows on dimmed cards too.
         let style = |color, current| {
-            let badge = Some(("home", color));
-            card_lines(&card, &CardState::closed("closed"), badge, current, 40)[0].spans[2].style
+            let badge = [("#acme".to_string(), color)];
+            card_lines(&card, &CardState::closed("closed"), &badge, current, 40)[0].spans[2].style
         };
         assert_eq!(style(None, true).bg, Some(Color::Cyan));
         assert_eq!(style(Some(Color::Red), true).bg, Some(Color::Red));
         assert_eq!(style(Some(Color::Red), false).fg, Some(Color::Red));
-        let colors = r#"{"path": "/x", "colors": {"home": "red", "lab": "nope"}}"#;
-        let config: BoardConfig = serde_json::from_str(colors).unwrap();
-        assert_eq!(config.color("home"), Some(Color::Red));
-        assert_eq!(config.color("lab"), None);
+    }
+
+    #[test]
+    fn labels_come_before_profiles() {
+        let card = parse_card("**Fix: it** [aaaaaaaa] #acme #büro-2: see [x]: y #z (12-22)");
+        assert_eq!(card.labels, ["acme", "büro-2"]);
+        assert_eq!((card.title.as_str(), card.id.as_str()), ("Fix: it", "aaaaaaaa"));
+        assert_eq!((card.text.as_str(), card.date.as_str()), ("see [x]: y #z", "12-22"));
+        assert!(parse_card("**A** [aaaaaaaa]: #acme b").labels.is_empty());
+        // Not the format, so the line stays whole.
+        let odd = "**A** [aaaaaaaa] acme: b";
+        assert_eq!(parse_card(odd).title, odd);
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app(dir.path());
+        let key = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
+        assert!(!app.is_label_key(key('l')), "nothing to choose from");
+        let source = "## Active\n- **Own** [aaaaaaaa] #own: a\n- **Far** [bbbbbbbb] #acme: b\n\
+            - **Near** [cccccccc] #acme: c\n- **Plain** [none]: d\n";
+        fs::write(dir.path().join("board.md"), source).unwrap();
+        for (id, profile) in [("aaaaaaaa", "home"), ("bbbbbbbb", "office"), ("cccccccc", "home")] {
+            app.session_profiles.insert(full(id), profile.into());
+        }
+        app.board_profile = "home".into();
+        app.refresh_board();
+        let order = |app: &App| {
+            let cards = &app.board.as_ref().unwrap().columns[0].cards;
+            cards.iter().map(|c| c.title.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(order(&app), ["Own", "Near", "Plain", "Far"]);
+
+        assert!(app.is_label_key(key('l')));
+        app.pick_label();
+        assert!(screen(&mut app, 170, 40).contains(" Label "));
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Enter);
+        // Its work in this profile, its work elsewhere, then the rest.
+        assert_eq!(order(&app), ["Near", "Far", "Own", "Plain"]);
+        assert_eq!(app.board_profile, "home");
+        let shown = screen(&mut app, 170, 40);
+        assert!(shown.contains("#acme") && shown.contains("Near  #acme "), "{shown}");
+        // Moving the work to another account keeps it together.
+        app.session_profiles.insert(full("bbbbbbbb"), "home".into());
+        app.refresh_board();
+        assert_eq!(order(&app), ["Far", "Near", "Own", "Plain"]);
+
+        // The configuration can name more labels, and their colors.
+        let labels = r#"{"path": "/x", "labels": {"acme": "red", "zoo": "nope"}}"#;
+        let config: BoardConfig = serde_json::from_str(labels).unwrap();
+        assert_eq!(config.label_color("acme"), Color::Red);
+        assert_eq!(config.label_color("zoo"), Color::Yellow);
+        app.board.as_mut().unwrap().config.labels = config.labels;
+
+        app.pick_label();
+        let picker = app.board.as_ref().unwrap().picker.clone().unwrap();
+        assert_eq!(picker, (vec!["all".into(), "acme".into(), "own".into(), "zoo".into()], 1));
+        press(&mut app, KeyCode::Up);
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.board.as_ref().unwrap().label, None);
+        for width in [1, 8, 12, 40] {
+            screen(&mut app, width, 20);
+        }
     }
 
     #[test]
