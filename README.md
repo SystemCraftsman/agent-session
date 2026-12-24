@@ -68,7 +68,9 @@ The board can keep a Claude chat below its columns, for instance with an agent t
 
 With a chat or `paths` configured, cards carry a badge with the profile of their session, and the board is set to one profile. Its cards stand out at the top of each column, those of other profiles are dimmed below them. `Ctrl-p` switches the profile from cards and chat alike, and with it the highlighted cards, the last messages, and the chat. Cards whose profile is not known have no badge and are never dimmed.
 
-Labels tell what a card is about, whichever profile runs its session, and stay when you move work to another account. `Ctrl-l` chooses one: its cards go first, those of the current profile stand out, and those still running elsewhere follow below them.
+Labels tell what a session is about, whichever profile runs it, and stay when you move work to another account. Name them with their colors in `labels`, then give one to a session with `Ctrl-l` in the list. It shows in the list and on the card of the session. Cards can also bring labels of their own, which the list shows too. A label given in the list counts more than those on the card and is saved in `~/.claude/agent-session-labels.json`. The board file itself is never changed.
+
+On the board, hold Ctrl and press `l`, then `p`, to move all work of a label to another profile, for instance when an account reaches its limit. Choose the label and the profile, and confirm. Sessions that are open but idle are closed and continue under the new profile when you open them again. Sessions that are busy or open in another terminal stay as they are, and so do Codex sessions. Repeat it later for those, or change a single session with `Ctrl-p` in the list. The history of a moved session goes to the new account.
 
 Point to the file in `~/.config/agent-session/config.json`:
 
@@ -174,6 +176,7 @@ Action shortcuts use a `Ctrl` prefix so that plain typing always goes to the sea
 | `Ctrl-a`            | Archive the selected session                   |
 | `Ctrl-v`            | Move the session to another project            |
 | `Ctrl-f`            | Fork or transfer the session to another agent  |
+| `Ctrl-l`            | Give the selected session a label              |
 | `Ctrl-b`            | Open the board, if one is configured           |
 | `Ctrl-q`            | Move between the list and the open chat        |
 | `Ctrl-w`            | Close the selected running session             |

@@ -1,5 +1,6 @@
 pub mod input;
 mod board;
+mod labels;
 mod launch;
 mod panes;
 pub mod syntax;
@@ -46,6 +47,7 @@ pub enum Mode {
     NewSelectAgent,
     NewSelectProfile,
     ProfileSelect,
+    LabelSelect,
     TitleEdit,
 }
 
@@ -448,6 +450,8 @@ pub struct App {
     pub profile_state: Option<ProfileState>,
     /// Per-session profile tags (session id -> profile), loaded from the sidecar.
     pub session_profiles: HashMap<String, String>,
+    pub labels: labels::Labels,
+    pub label_state: Option<labels::LabelState>,
     last_profile_refresh: Instant,
     /// Running Claude sessions by ID. Codex has no live status.
     pub live: HashMap<String, crate::live::LiveSession>,
@@ -540,6 +544,8 @@ impl App {
             profile_label: crate::router::profile_name(),
             codex_profile_label: crate::router::codex_profile_name(),
             profile_state: None,
+            labels: Default::default(),
+            label_state: None,
             session_profiles: {
                 // Merge the Claude and Codex profile maps: session ids are unique
                 // UUIDs across agents, so a single lookup table serves both.
@@ -1762,6 +1768,7 @@ impl App {
         self.codex_profile_label = crate::router::codex_profile_name();
         self.codex_profile_targets =
             crate::router::codex_profile_targets(&crate::codex::get_codex_home());
+        self.labels.refresh(&get_claude_home());
     }
 
     fn refresh_session_profiles_from(&mut self, claude_home: &Path, codex_home: &Path) {

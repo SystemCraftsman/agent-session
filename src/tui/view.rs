@@ -35,6 +35,12 @@ fn profile_badge(session: &crate::session::Session, profile: Option<&str>) -> (S
     }
 }
 
+/// Labels of a session, shown after its profile.
+fn label_badges(app: &App, session: &crate::session::Session) -> Vec<Span<'static>> {
+    let badge = |label| Span::styled(format!(" #{label}"), Style::new().fg(app.labels.color(label)));
+    app.labels.of(&session.id).into_iter().map(badge).collect()
+}
+
 /// Live status shown after the profile, empty for closed sessions.
 fn live_badge(live: Option<&LiveSession>) -> (String, Color) {
     match live {
@@ -161,25 +167,31 @@ fn compact_row(
         .and_then(LiveSession::lasted)
         .map_or_else(String::new, |lasted| format!(" {lasted}"));
     let len = |s: &str| s.chars().count();
-    let fixed = 4 + len(&profile) + len(agent) + len(&right);
+    let labels = label_badges(app, session);
+    let labels_len: usize = labels.iter().map(Span::width).sum();
+    let fixed = 4 + len(&profile) + labels_len + len(agent) + len(&right);
     let title = truncate_str(&app.session_display_label(session), width.saturating_sub(fixed));
     let pad = " ".repeat(width.saturating_sub(fixed + len(&title)));
     let mut style = Style::default().fg(if selected { Color::White } else { app.theme.text });
     if open_here {
         style = style.bold();
     }
-    Line::from(vec![
+    let mut spans = vec![
         Span::styled(cursor, Style::default().fg(app.theme.cursor_color)),
         dot,
         Span::styled(title, style),
         Span::styled(profile, Style::default().fg(profile_fg)),
+    ];
+    spans.extend(labels);
+    spans.extend([
         Span::styled(agent, Style::default().fg(Color::Magenta)),
         Span::raw(pad),
         Span::styled(
             right,
             Style::default().fg(live.map_or(Color::Reset, |l| live_color(l.status))),
         ),
-    ])
+    ]);
+    Line::from(spans)
 }
 
 /// Render the full TUI frame.
@@ -247,6 +259,9 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     if app.mode == Mode::ProfileSelect {
         render_profile_picker(frame, app, area);
     }
+    if let Some(state) = app.label_state.as_ref().filter(|_| app.mode == Mode::LabelSelect) {
+        super::board::render_picker(frame, " Label ", &state.options, state.selected);
+    }
 }
 
 /// Render the session list with single-line entries.
@@ -300,7 +315,10 @@ fn render_flat_session_list(frame: &mut Frame, app: &App, area: Rect) {
         let agent_tag_len = agent_tag.chars().count();
         let (prof_tag, prof_color) = profile_badge(session, app.effective_session_profile(session));
         let (live_tag, live_fg) = live_badge(app.live_session(session));
-        let prof_len = prof_tag.chars().count() + live_tag.chars().count();
+        let labels = label_badges(app, session);
+        let prof_len = prof_tag.chars().count()
+            + labels.iter().map(Span::width).sum::<usize>()
+            + live_tag.chars().count();
 
         let label = app.session_display_label(session);
         let max_msg_len =
@@ -327,6 +345,7 @@ fn render_flat_session_list(frame: &mut Frame, app: &App, area: Rect) {
         if !prof_tag.is_empty() {
             spans.push(Span::styled(prof_tag, Style::default().fg(prof_color)));
         }
+        spans.extend(labels);
         if !live_tag.is_empty() {
             spans.push(Span::styled(live_tag, Style::default().fg(live_fg)));
         }
@@ -484,7 +503,10 @@ fn render_grouped_session_list(frame: &mut Frame, app: &App, area: Rect) {
                 let (prof_tag, prof_color) =
                     profile_badge(session, app.effective_session_profile(session));
                 let (live_tag, live_fg) = live_badge(app.live_session(session));
-                let prof_len = prof_tag.chars().count() + live_tag.chars().count();
+                let labels = label_badges(app, session);
+                let prof_len = prof_tag.chars().count()
+                    + labels.iter().map(Span::width).sum::<usize>()
+                    + live_tag.chars().count();
 
                 let label = app.session_display_label(session);
                 let max_msg_len = width.saturating_sub(
@@ -514,6 +536,7 @@ fn render_grouped_session_list(frame: &mut Frame, app: &App, area: Rect) {
                 if !prof_tag.is_empty() {
                     spans.push(Span::styled(prof_tag, Style::default().fg(prof_color)));
                 }
+                spans.extend(labels);
                 if !live_tag.is_empty() {
                     spans.push(Span::styled(live_tag, Style::default().fg(live_fg)));
                 }
@@ -1598,11 +1621,15 @@ fn render_status_bar(frame: &mut Frame, app: &App, area: Rect) {
                 Span::styled(" back", dim),
             ])
         }
-        Mode::ProfileSelect => {
+        Mode::ProfileSelect | Mode::LabelSelect => {
             let key_style = Style::default().fg(Color::White).bold();
             Line::from(vec![
                 Span::styled(
-                    " Set session profile: ",
+                    if app.mode == Mode::LabelSelect {
+                        " Set session label: "
+                    } else {
+                        " Set session profile: "
+                    },
                     Style::default().fg(app.theme.cursor_color).bold(),
                 ),
                 Span::styled("↑↓", key_style),
@@ -1725,6 +1752,7 @@ fn render_status_bar(frame: &mut Frame, app: &App, area: Rect) {
                         Span::styled("^p ", dim),
                         Span::styled("profile", dim),
                         Span::raw("  "),
+                        Span::styled(if app.labels.known.is_empty() { "" } else { "^l label  " }, dim),
                         Span::styled(if app.board_configured { "^b board  " } else { "" }, dim),
                         Span::styled("^w ", dim),
                         Span::styled("close", dim),

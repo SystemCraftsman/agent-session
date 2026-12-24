@@ -256,13 +256,10 @@ impl App {
     pub(super) fn take_event(&mut self, event: Event) -> Option<KeyEvent> {
         match event {
             Event::Key(key) if key.kind == KeyEventKind::Release => None,
+            Event::Key(key) if self.is_label_sequence(key) => None,
             // Works from the chat too, which is the one it switches.
             Event::Key(key) if self.is_profile_key(key) => {
                 self.pick_chat_profile();
-                None
-            }
-            Event::Key(key) if self.is_label_key(key) => {
-                self.pick_label();
                 None
             }
             Event::Key(key) if self.chat_focused() => {
