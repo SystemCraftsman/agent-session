@@ -31,6 +31,9 @@ pub(crate) struct BoardConfig {
     /// chat, it is also limited to the profile the chat is set to.
     #[serde(default)]
     pub(crate) messages: Vec<String>,
+    /// Labels to choose from, with their colors. Cards can have others too.
+    #[serde(default)]
+    pub(crate) labels: BTreeMap<String, String>,
     /// A Claude chat to keep below the columns.
     pub(crate) chat: Option<BoardChat>,
     #[serde(default)]
@@ -80,9 +83,15 @@ impl BoardConfig {
         self.chat.is_some() || !self.paths.is_empty()
     }
 
-    /// Color chosen for a column or a profile.
-    pub(crate) fn color(&self, name: &str) -> Option<ratatui::style::Color> {
-        self.colors.get(name)?.parse().ok()
+    /// Color of a label, yellow unless configured.
+    pub(crate) fn label_color(&self, label: &str) -> ratatui::style::Color {
+        let chosen = self.labels.get(label).and_then(|color| color.parse().ok());
+        chosen.unwrap_or(ratatui::style::Color::Yellow)
+    }
+
+    /// Color chosen for a column.
+    pub(crate) fn color(&self, column: &str) -> Option<ratatui::style::Color> {
+        self.colors.get(column)?.parse().ok()
     }
 }
 

@@ -64,7 +64,7 @@ impl App {
     pub fn chat_focused(&self) -> bool {
         self.focus_chat
             && matches!(self.mode, Mode::Browsing | Mode::Board)
-            && !self.picking_profile()
+            && !self.picking()
             && self.shown_pane().is_some()
     }
 
@@ -266,6 +266,10 @@ impl App {
             // Works from the chat too, which is the one it switches.
             Event::Key(key) if self.is_profile_key(key) => {
                 self.pick_chat_profile();
+                None
+            }
+            Event::Key(key) if self.is_label_key(key) => {
+                self.pick_label();
                 None
             }
             Event::Key(key) if self.chat_focused() => {
