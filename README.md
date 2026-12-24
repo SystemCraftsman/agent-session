@@ -38,12 +38,23 @@ Press Enter on a session to open the conversation viewer, which renders the full
 Resuming a session opens it inside Agent Session, to the right of the list. The list stays live: it shows which sessions are working, which wait for an answer, and for how long. Open as many chats as you like and switch between them from the list; the others keep running.
 
 - **Claude** sessions run in Claude Code's background service, so they survive when Agent Session closes. Open it again to return to them. In a folder you have not trusted yet, Claude asks first and that session runs directly.
-- **Codex** sessions run directly and end with Agent Session, which warns before quitting.
+- **Codex** sessions run in a Codex server that Agent Session starts for each profile, so they survive too, even while they wait for an approval. They open with the approval policy and sandbox of their profile, and shell functions or aliases you have for `codex` still apply. This relies on Codex's experimental app server. Where it is not available, or a profile has provider settings it cannot pass on safely, the session runs directly and ends with Agent Session, which warns before quitting.
 - Press `Ctrl-o` in the viewer to resume in the current terminal instead, leaving Agent Session.
 
 `Ctrl-q` moves between chat and list. `Ctrl-Right` and `Ctrl-Left` do too, unless macOS uses them to switch desktops. The chat receives every other key. `Ctrl-w` in the list closes the selected session and keeps its conversation.
 
 Live status is available for Claude sessions. It comes from records Claude Code keeps for running processes, an internal format that may change.
+
+### Messages To Codex Sessions
+
+Claude sessions can message each other. For Codex sessions running in the background, any agent or script can use two commands:
+
+```bash
+agent-session codex running --profile primary
+agent-session codex send 1a2b3c4d "Please run the tests again" --profile primary
+```
+
+The first lists them as JSON with title, status, folder and profile. The second hands a message to one of them, which takes it up when it is free. With `--profile` it refuses sessions of other profiles.
 
 ### Board
 

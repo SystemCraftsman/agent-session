@@ -1,4 +1,5 @@
 pub mod codex;
+pub mod codex_server;
 pub mod convert;
 pub mod discovery;
 pub mod filter;

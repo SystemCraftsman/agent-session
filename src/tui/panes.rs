@@ -83,6 +83,7 @@ impl App {
     pub(super) fn attach_command(&self, session: &Session) -> Option<String> {
         self.live_session(session)
             .filter(|live| live.background)
+            .filter(|live| !live.is_codex())
             .map(|live| attach_command(&session.id, &live.config_dir))
     }
 
@@ -187,7 +188,13 @@ impl App {
                 let resumed = (!session.id.starts_with(PENDING)).then_some(session.id.as_str());
                 background_script(&request.cmd, resumed).unwrap_or_else(|| request.cmd.clone())
             }
-            (Agent::Codex, _) => request.cmd.clone(),
+            (Agent::Codex, _) => {
+                self.codex_closed.remove(&session.id);
+                let stand_in = self.codex_stand_in.as_deref();
+                stand_in
+                    .and_then(|stand_in| codex_script(&request.cmd, stand_in))
+                    .unwrap_or_else(|| request.cmd.clone())
+            }
         };
         let area = self.chat_area;
         let (rows, cols) = if area.is_empty() {
@@ -407,7 +414,9 @@ impl App {
     fn identify_pane(&mut self, index: usize) {
         let pane = &self.panes[index];
         let pending = pane.session.id.starts_with(PENDING);
-        if let Some(short) = pane.term.session_id() {
+        // Codex tells no ID here, only that a server runs the session.
+        let reported = pane.term.session_id();
+        if let Some(short) = reported.filter(|_| pane.session.agent == Agent::Claude) {
             if pane.session.id.starts_with(&short) {
                 return;
             }
@@ -513,7 +522,15 @@ impl App {
             return;
         }
         if let Some(live) = background {
-            stop_background(&session.id, &live.config_dir);
+            if live.is_codex() {
+                let (socket, id) = (live.config_dir.clone(), session.id.clone());
+                self.codex_closed.insert(id.clone());
+                let closed = self.codex_closed.clone();
+                std::thread::spawn(move || crate::codex_server::close(&socket, &id, &closed));
+                self.live.remove(&session.id);
+            } else {
+                stop_background(&session.id, &live.config_dir);
+            }
         }
         if let Some(index) = pane {
             self.remove_pane(index);
@@ -529,7 +546,7 @@ impl App {
             .count()
     }
 
-    /// Claude sessions opened here that keep running after we quit.
+    /// Sessions opened here that keep running after we quit.
     pub(super) fn background_panes(&self) -> usize {
         self.panes
             .iter()
@@ -710,6 +727,18 @@ fn background_script(cmd: &str, resumed: Option<&str>) -> Option<String> {
     ))
 }
 
+/// Run a Codex command with our stand-in for `codex` first in the `PATH`. It
+/// opens a window onto a server, or runs the real one.
+fn codex_script(cmd: &str, stand_in: &Path) -> Option<String> {
+    let shell = std::env::var("SHELL").unwrap_or_default();
+    let (dir, launch) = split_cd(cmd)?;
+    if shell.ends_with("/fish") || !(launch == "codex" || launch.starts_with("codex ")) {
+        return None;
+    }
+    let stand_in = quote(&stand_in.to_string_lossy());
+    Some(format!("cd {dir} && PATH={stand_in}:\"$PATH\" {launch}"))
+}
+
 /// Config directory to name for the service running a session, whatever
 /// profile the session is tagged with now. `None` means Claude's default.
 fn service_dir(config_dir: &Path) -> Option<&Path> {
@@ -822,6 +851,17 @@ mod tests {
         assert!(rest.starts_with("run_it -r abc"));
         assert_eq!(quoted_option(cmd, "-n").as_deref(), Some("Bob's \"x\""));
         assert_eq!(quoted_option("cd '/' && run_it", "-n"), None);
+    }
+
+    #[test]
+    fn codex_chats_start_through_the_stand_in() {
+        let script = |cmd| codex_script(cmd, Path::new("/x/bin"));
+        assert_eq!(
+            script("cd '/tmp' && codex --profile home resume abc").unwrap(),
+            "cd '/tmp' && PATH='/x/bin':\"$PATH\" codex --profile home resume abc"
+        );
+        assert!(script("cd '/tmp' && codex").is_some());
+        assert!(script("cd '/tmp' && codexy").is_none() && script("codex").is_none());
     }
 
     #[test]

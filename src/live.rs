@@ -1,4 +1,5 @@
-//! Live status of running Claude Code sessions.
+//! Live status of running sessions. This module reads those of Claude Code;
+//! for Codex see `codex_server`.
 //!
 //! Claude Code keeps one JSON record per running process in
 //! `<config dir>/sessions/`. The format is internal and undocumented, so every
@@ -39,9 +40,11 @@ pub struct LiveSession {
     pub status: LiveStatus,
     /// When the status last changed, in Unix milliseconds. 0 when unknown.
     pub since_ms: u64,
-    /// Runs in Claude Code's background service rather than in a terminal.
+    /// Keeps running without a terminal: in Claude Code's background service or
+    /// in one of our Codex servers.
     pub background: bool,
-    /// Config directory of the profile that runs it.
+    /// Config directory of the Claude profile that runs it, or the socket of the
+    /// Codex server.
     pub config_dir: PathBuf,
     /// Folder it was started in.
     pub cwd: String,
@@ -51,10 +54,17 @@ pub struct LiveSession {
 impl LiveSession {
     /// Profile it runs under, going by the usual `~/.claude-<profile>` name.
     pub fn profile(&self) -> Option<&str> {
+        if self.is_codex() {
+            return crate::codex_server::socket_profile(&self.config_dir);
+        }
         self.config_dir
             .file_name()?
             .to_str()?
             .strip_prefix(".claude-")
+    }
+
+    pub fn is_codex(&self) -> bool {
+        self.config_dir.extension().is_some_and(|e| e == "sock")
     }
 
     /// Status and how long it has lasted, such as `waiting 5m`.

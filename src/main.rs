@@ -1,4 +1,5 @@
 mod codex;
+mod codex_server;
 mod convert;
 mod discovery;
 mod filter;
@@ -44,6 +45,42 @@ struct Cli {
     /// Start in flat list view (default: grouped by project)
     #[arg(long = "flat")]
     flat: bool,
+
+    #[command(subcommand)]
+    command: Option<Action>,
+}
+
+#[derive(clap::Subcommand, Debug)]
+enum Action {
+    /// Codex sessions that run in the background
+    #[command(subcommand)]
+    Codex(CodexAction),
+}
+
+#[derive(clap::Subcommand, Debug)]
+enum CodexAction {
+    /// List them as JSON
+    Running {
+        /// Only sessions of this profile
+        #[arg(long)]
+        profile: Option<String>,
+    },
+    /// Send a message to one of them
+    Send {
+        /// Session ID or its beginning
+        id: String,
+        #[arg(allow_hyphen_values = true)]
+        message: String,
+        /// Refuse unless the session runs under this profile
+        #[arg(long)]
+        profile: Option<String>,
+    },
+    /// Run codex as a window onto a server. Our chats use this.
+    #[command(hide = true)]
+    Launch {
+        #[arg(last = true)]
+        arguments: Vec<String>,
+    },
 }
 
 /// Parse a human-friendly duration string into a chrono::Duration.
@@ -70,8 +107,46 @@ fn parse_duration(s: &str) -> Result<chrono::Duration, String> {
     }
 }
 
+fn act(Action::Codex(action): Action) -> Result<(), String> {
+    let home = codex::get_codex_home();
+    match action {
+        CodexAction::Launch { arguments } => return Err(codex_server::launch(&home, &arguments)),
+        CodexAction::Running { profile } => {
+            let mut running: Vec<_> = codex_server::read_live_sessions(&home)
+                .into_iter()
+                .filter(|(_, live)| profile.is_none() || live.profile() == profile.as_deref())
+                .collect();
+            running.sort_by(|a, b| a.0.cmp(&b.0));
+            let rows: Vec<_> = running
+                .iter()
+                .map(|(id, live)| {
+                    let title = codex::find_codex_session(&home, id)
+                        .map(|session| session.custom_title.unwrap_or(session.first_message));
+                    serde_json::json!({
+                        "id": id, "title": title, "status": live.status.label(),
+                        "profile": live.profile(), "cwd": live.cwd,
+                    })
+                })
+                .collect();
+            println!("{:#}", serde_json::Value::from(rows));
+        }
+        CodexAction::Send { id, message, profile } => {
+            let id = codex_server::send(&home, &id, &message, profile.as_deref())?;
+            println!("Sent to {id}");
+        }
+    }
+    Ok(())
+}
+
 fn main() {
     let cli = Cli::parse();
+    if let Some(action) = cli.command {
+        if let Err(error) = act(action) {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+        return;
+    }
 
     let claude_home = get_claude_home();
     let projects_dir = claude_home.join("projects");

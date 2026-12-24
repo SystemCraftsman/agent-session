@@ -31,6 +31,7 @@ use crate::theme::Theme;
 use input::handle_input;
 use launch::{wait_for_agent, NewSessionLaunch};
 pub use panes::Pane;
+pub use term::SESSION_OSC;
 use panes::PaneRequest;
 
 /// TUI interaction mode.
@@ -469,6 +470,12 @@ pub struct App {
     pub board_configured: bool,
     /// Sessions started here whose transcript does not exist yet.
     awaiting: HashSet<String>,
+    /// What the sessions in our Codex servers are doing.
+    codex: crate::codex_server::Watcher,
+    /// Folder with our stand-in for `codex`. Without it, chats run directly.
+    codex_stand_in: Option<PathBuf>,
+    /// Codex sessions closed here. Their server lets go of them later.
+    codex_closed: HashSet<String>,
     /// Running sessions whose profile was looked at, so that a tag the user
     /// clears stays cleared.
     profiled: HashSet<String>,
@@ -563,6 +570,9 @@ impl App {
             board_profile: String::new(),
             board_configured: false,
             awaiting: HashSet::new(),
+            codex: Default::default(),
+            codex_stand_in: None,
+            codex_closed: HashSet::new(),
             profiled: HashSet::new(),
             pending_count: 0,
             confirming: None,
@@ -1778,6 +1788,13 @@ impl App {
 
     fn refresh_live_from(&mut self, config_dirs: &[PathBuf], claude_home: &Path) {
         self.live = crate::live::read_live_sessions(config_dirs);
+        let mut codex = self.codex.sessions();
+        // Working again means that someone opened it again.
+        self.codex_closed.retain(|id| {
+            codex.get(id).is_some_and(|live| live.status == crate::live::LiveStatus::Idle)
+        });
+        codex.retain(|id, _| !self.codex_closed.contains(id));
+        self.live.extend(codex);
         self.last_live_refresh = Some(Instant::now());
         // Pickers and confirmations hold list positions, so only grow the list
         // while plainly browsing it.
@@ -1796,6 +1813,7 @@ impl App {
         let new: Vec<(String, Option<String>)> = self
             .sessions
             .iter()
+            .filter(|s| s.agent == crate::session::Agent::Claude)
             .filter(|s| !self.profiled.contains(&s.id) && !self.awaiting.contains(&s.id))
             .filter_map(|s| {
                 let profile = self.live_session(s)?.profile().map(str::to_string);
@@ -1825,9 +1843,15 @@ impl App {
         let known: HashSet<&str> = self.sessions.iter().map(|s| s.id.as_str()).collect();
         let new: Vec<Session> = self
             .live
-            .keys()
-            .filter(|id| !known.contains(id.as_str()))
-            .filter_map(|id| crate::discovery::find_session(claude_home, id))
+            .iter()
+            .filter(|(id, _)| !known.contains(id.as_str()))
+            .filter_map(|(id, live)| {
+                if live.is_codex() {
+                    let codex_home = crate::codex::get_codex_home();
+                    return crate::codex::find_codex_session(&codex_home, id);
+                }
+                crate::discovery::find_session(claude_home, id)
+            })
             .collect();
         let index = search::build_session_index(claude_home, &new);
         Arc::make_mut(&mut self.session_index).extend(index);
@@ -1920,9 +1944,8 @@ impl App {
     /// Live state of a session, or `None` when it is closed or its agent does
     /// not report one.
     pub fn live_session(&self, session: &Session) -> Option<&crate::live::LiveSession> {
-        (session.agent == crate::session::Agent::Claude)
-            .then(|| self.live.get(&session.id))
-            .flatten()
+        let codex = session.agent == crate::session::Agent::Codex;
+        self.live.get(&session.id).filter(|live| live.is_codex() == codex)
     }
 
     /// Refresh external profile changes and clear expired status messages.
@@ -2066,6 +2089,11 @@ pub fn run(
     let claude_home = get_claude_home();
     let session_index = search::build_session_index(&claude_home, &sessions);
     let mut app = App::new(sessions, session_index, theme, grouped_view);
+    let codex_home = crate::codex::get_codex_home();
+    if codex_home.is_dir() {
+        app.codex_stand_in = crate::codex_server::stand_in(&codex_home).ok();
+        app.codex = crate::codex_server::Watcher::start(codex_home);
+    }
     app.board_configured = !matches!(crate::profiles::board_config(), Ok(None));
     let mut deferred_command: Option<(String, Option<String>)> = None;
     let mut launch_warning: Option<String> = None;

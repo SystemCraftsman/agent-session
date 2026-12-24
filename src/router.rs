@@ -157,6 +157,16 @@ pub fn codex_approval_policy(codex_home: &Path, profile: Option<&str>) -> String
         .unwrap_or_else(|| "on-request".to_string())
 }
 
+/// Sandbox a Codex profile asks for, else the base `config.toml`, if either
+/// does.
+pub fn codex_sandbox_mode(codex_home: &Path, profile: Option<&str>) -> Option<String> {
+    let of = |file: String| toml_top_level(&codex_home.join(file), "sandbox_mode");
+    profile
+        .filter(|p| crate::profiles::valid_name(p))
+        .and_then(|p| of(format!("{p}.config.toml")))
+        .or_else(|| of("config.toml".to_string()))
+}
+
 /// Model provider and model a Codex profile resolves to. A profile file that
 /// does not set them inherits the base `config.toml` values.
 #[derive(Debug, Clone, PartialEq, Eq)]
