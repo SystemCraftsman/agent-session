@@ -241,6 +241,9 @@ fn custom_title_applied_during_discovery() {
         .find(|s| s.id == "titled-session")
         .expect("session discovered");
     assert_eq!(s.custom_title.as_deref(), Some("Renamed In Sidecar"));
+    // A new fork is loaded by itself.
+    let alone = agent_session::codex::find_codex_session(home.path(), "titled-session").unwrap();
+    assert_eq!(alone.custom_title.as_deref(), Some("Renamed In Sidecar"));
 }
 
 #[test]
@@ -381,4 +384,31 @@ fn rebind_switches_provider_in_place() {
             "work_enmaas|rits/zai-org/glm-5-3"
         );
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn names_are_passed_on_to_codex() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let program = |name: &str, answer: &str| {
+        let path = dir.path().join(name);
+        let log = dir.path().join("log");
+        let script = format!(
+            "#!/bin/sh\nread a; read b; read c\nprintf '%s\\n' \"$1 $c\" > '{}'\necho '{{\"id\":0}}'\n{answer}\n",
+            log.display()
+        );
+        std::fs::write(&path, script).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path.to_string_lossy().into_owned()
+    };
+    let name = |codex: &str| agent_session::codex::name_in_codex(codex, dir.path(), "abc", "It's (fork)");
+    assert_eq!(name(&program("ok", "echo '{\"id\":1,\"result\":{}}'")), Ok(()));
+    let log = std::fs::read_to_string(dir.path().join("log")).unwrap();
+    assert!(log.starts_with("app-server ") && log.contains("thread/name/set"), "{log}");
+    assert!(log.contains("\"threadId\":\"abc\"") && log.contains("It's (fork)"), "{log}");
+    let refused = program("no", "echo '{\"id\":1,\"error\":{\"message\":\"nope\"}}'");
+    assert!(name(&refused).unwrap_err().contains("nope"));
+    assert!(name(&program("quit", "exit 1")).is_err());
+    assert!(name("/no/such/codex").is_err());
 }

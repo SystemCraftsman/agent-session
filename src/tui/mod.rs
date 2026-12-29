@@ -1,5 +1,6 @@
 pub mod input;
 mod board;
+pub mod commands;
 mod labels;
 mod launch;
 mod panes;
@@ -103,8 +104,10 @@ pub enum Action {
     ForkSession {
         cmd: String,
         title: Option<String>,
+        profile: Option<String>,
     },
     CloneSession {
+        id: String,
         cmd: String,
         title: Option<String>,
         warning: Option<String>,
@@ -331,6 +334,15 @@ pub struct NewProfileState {
     pub agent: crate::session::Agent,
     pub options: Vec<String>,
     pub selected: usize,
+    /// Set when it will be a fork rather than an empty session.
+    pub fork: Option<PendingFork>,
+}
+
+/// A fork whose profile is being chosen.
+pub struct PendingFork {
+    pub session: Session,
+    /// Ask for its title next.
+    pub ask_title: bool,
 }
 
 /// State for the per-session profile picker. Supported for Claude (whose
@@ -348,7 +360,7 @@ pub struct ProfileState {
 pub enum TitleEditContext {
     Rename { session: Session },
     NewSession { cwd: String, profile: String },
-    Fork { session_id: String, cwd: String },
+    Fork { session_id: String, cwd: String, profile: Option<String> },
 }
 
 /// State for title editing.
@@ -473,6 +485,8 @@ pub struct App {
     pub board_configured: bool,
     /// Sessions started here whose transcript does not exist yet.
     awaiting: HashSet<String>,
+    /// Pass titles on to Codex. Off in tests, which must not reach the real one.
+    names_in_codex: bool,
     /// Running sessions whose profile was looked at, so that a tag the user
     /// clears stays cleared.
     profiled: HashSet<String>,
@@ -569,6 +583,7 @@ impl App {
             board_profile: String::new(),
             board_configured: false,
             awaiting: HashSet::new(),
+            names_in_codex: false,
             profiled: HashSet::new(),
             pending_count: 0,
             confirming: None,
@@ -784,8 +799,8 @@ impl App {
         if display_idx >= self.display_entries.len() {
             return Err("invalid index".to_string());
         }
-        let entry = &self.display_entries[display_idx];
-        let session = self.display_session(entry).clone();
+        let entry = self.display_entries[display_idx].clone();
+        let session = self.display_session(&entry).clone();
 
         match session.agent {
             crate::session::Agent::Codex => {
@@ -793,6 +808,7 @@ impl App {
                     .source_path
                     .as_deref()
                     .ok_or("codex session missing source path")?;
+                self.close_for_archive(&session)?;
                 crate::codex::archive_codex_session(&crate::codex::get_codex_home(), source)?;
             }
             crate::session::Agent::Claude => {
@@ -801,6 +817,10 @@ impl App {
                     .join("projects")
                     .join(&session.project_path)
                     .join(format!("{}.jsonl", session.id));
+                if !src.is_file() {
+                    return Err("it has no conversation yet".to_string());
+                }
+                self.close_for_archive(&session)?;
                 let archive_dir = claude_home
                     .join("projects-archive")
                     .join(&session.project_path);
@@ -809,7 +829,7 @@ impl App {
                     .map_err(|e| format!("failed to create archive dir: {e}"))?;
 
                 let dst = archive_dir.join(format!("{}.jsonl", session.id));
-                std::fs::rename(&src, &dst).map_err(|e| format!("failed to move session: {e}"))?;
+                crate::discovery::move_record(&src, &dst)?;
             }
         }
 
@@ -902,8 +922,7 @@ impl App {
                     .map_err(|e| format!("failed to create projects dir: {e}"))?;
 
                 let dst = live_dir.join(format!("{}.jsonl", session.id));
-                std::fs::rename(&src, &dst)
-                    .map_err(|e| format!("failed to restore session: {e}"))?;
+                crate::discovery::move_record(&src, &dst)?;
             }
         }
 
@@ -1319,12 +1338,56 @@ impl App {
             agent,
             options,
             selected,
+            fork: None,
         });
         self.mode = Mode::NewSelectProfile;
     }
 
+    /// Ask which profile a fork should use, starting at the one of its source.
+    /// Returns false when `agent` has no profiles to choose from.
+    pub fn start_fork_profile(
+        &mut self,
+        session: Session,
+        agent: crate::session::Agent,
+        ask_title: bool,
+    ) -> bool {
+        let options = match agent {
+            crate::session::Agent::Claude => crate::router::claude_profiles().unwrap_or_default(),
+            crate::session::Agent::Codex => {
+                crate::router::codex_config_profiles(&crate::codex::get_codex_home())
+            }
+        };
+        if options.is_empty() {
+            return false;
+        }
+        let selected = [
+            self.effective_session_profile(&session),
+            self.default_profile_for_agent(agent),
+        ]
+        .into_iter()
+        .flatten()
+        .find_map(|wanted| options.iter().position(|profile| profile == wanted))
+        .unwrap_or(0);
+        self.new_profile_state = Some(NewProfileState {
+            cwd: session.cwd.clone(),
+            agent,
+            options,
+            selected,
+            fork: Some(PendingFork { session, ask_title }),
+        });
+        self.mode = Mode::NewSelectProfile;
+        true
+    }
+
     /// Start title input for forking a session.
-    pub fn start_fork_title(&mut self, session_id: String, cwd: String) {
+    pub fn start_fork_title(
+        &mut self,
+        session_id: String,
+        cwd: String,
+        profile: Option<String>,
+    ) {
+        // One that was not chosen is inherited.
+        let profile = profile.or_else(|| self.session_profiles.get(&session_id).cloned());
         let existing = self
             .find_session(&session_id)
             .and_then(|s| s.custom_title.clone());
@@ -1334,7 +1397,7 @@ impl App {
         };
         let cursor = prefill.len();
         self.title_edit = Some(TitleEditState {
-            context: TitleEditContext::Fork { session_id, cwd },
+            context: TitleEditContext::Fork { session_id, cwd, profile },
             query: prefill,
             cursor,
             return_mode: Mode::Conversation,
@@ -1348,10 +1411,8 @@ impl App {
             Some(TitleEditContext::NewSession { profile, .. }) => {
                 Some(crate::router::claude_launcher(Some(profile))?)
             }
-            Some(TitleEditContext::Fork { session_id, .. }) => {
-                Some(crate::router::claude_launcher(
-                    self.session_profiles.get(session_id).map(String::as_str),
-                )?)
+            Some(TitleEditContext::Fork { profile, .. }) => {
+                Some(crate::router::claude_launcher(profile.as_deref())?)
             }
             _ => None,
         };
@@ -1396,6 +1457,13 @@ impl App {
                             std::path::Path::new(path),
                             &title,
                         )?;
+                        if self.names_in_codex && !title.is_empty() {
+                            let (id, title) = (session.id.clone(), title.clone());
+                            let home = crate::codex::get_codex_home();
+                            std::thread::spawn(move || {
+                                crate::codex::name_in_codex("codex", &home, &id, &title)
+                            });
+                        }
                     }
                     crate::session::Agent::Claude => {
                         crate::titles::save_custom_title(
@@ -1469,19 +1537,15 @@ impl App {
                     cwd,
                 }))
             }
-            TitleEditContext::Fork { session_id, cwd } => {
+            TitleEditContext::Fork { session_id, cwd, profile } => {
                 let escaped_cwd = cwd.replace('\'', "'\\''");
                 let launcher = claude_launcher.ok_or("no Claude launcher resolved")?;
-                let remote_control = crate::router::claude_remote_control(
-                    self.session_profiles
-                        .get(&session_id)
-                        .map(String::as_str)
-                        .or(self.profile_label.as_deref()),
-                );
+                let shown = profile.as_deref().or(self.profile_label.as_deref());
+                let remote_control = crate::router::claude_remote_control(shown);
                 if title.is_empty() {
                     let tab_title = self
                         .find_session(&session_id)
-                        .map(|s| self.session_terminal_title(s));
+                        .map(|s| s.title_label_with_profile(shown));
                     self.mode = state.return_mode;
                     return Ok(Some(Action::ForkSession {
                         cmd: format!(
@@ -1496,6 +1560,7 @@ impl App {
                             }
                         ),
                         title: tab_title,
+                        profile,
                     }));
                 }
                 let escaped_title = title.replace('\'', "'\\''");
@@ -1516,11 +1581,9 @@ impl App {
                     title: Some(crate::session::format_title_label(
                         crate::session::Agent::Claude,
                         &title,
-                        self.session_profiles
-                            .get(&session_id)
-                            .map(String::as_str)
-                            .or(self.profile_label.as_deref()),
+                        shown,
                     )),
+                    profile,
                 }))
             }
         }
@@ -2073,6 +2136,7 @@ pub fn run(
     let claude_home = get_claude_home();
     let session_index = search::build_session_index(&claude_home, &sessions);
     let mut app = App::new(sessions, session_index, theme, grouped_view);
+    app.names_in_codex = true;
     app.board_configured = !matches!(crate::profiles::board_config(), Ok(None));
     let mut deferred_command: Option<(String, Option<String>)> = None;
     let mut launch_warning: Option<String> = None;
@@ -2197,8 +2261,7 @@ pub fn run(
                         app.open_or_report(request);
                     }
                     // Only Claude forks natively, into a session it names itself.
-                    Action::ForkSession { cmd, title } => {
-                        let profile = app.fork_profile(&cmd);
+                    Action::ForkSession { cmd, title, profile } => {
                         let request = PaneRequest {
                             cmd,
                             title,
@@ -2210,11 +2273,12 @@ pub fn run(
                         app.open_or_report(request);
                     }
                     Action::CloneSession {
+                        id,
                         cmd,
                         title,
                         warning,
                     } => {
-                        app.open_clone(cmd, title);
+                        app.open_clone(&id, cmd, title);
                         launch_warning = warning;
                         if let Some(warning) = launch_warning.take() {
                             app.set_status(warning);

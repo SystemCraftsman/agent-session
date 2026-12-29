@@ -11,7 +11,7 @@ use ratatui::style::Color;
 use super::{board, App, Mode};
 use crate::discovery::get_claude_home;
 
-pub(super) const NO_LABEL: &str = "none";
+const MAX_LABEL: usize = 24;
 
 #[derive(Default)]
 pub struct Labels {
@@ -24,11 +24,89 @@ pub struct Labels {
     pub(super) cards: Vec<(String, Vec<String>)>,
 }
 
-/// The session to label and the choice under the cursor.
+/// The session to label, what was typed, and the choices that leaves.
 pub struct LabelState {
     session_id: String,
-    pub(super) options: Vec<String>,
+    all: Vec<String>,
+    typed: String,
+    choices: Vec<Choice>,
     pub(super) selected: usize,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum Choice {
+    Give(String),
+    Create(String),
+    Remove,
+}
+
+impl LabelState {
+    fn new(session_id: String, all: Vec<String>, current: &[&str]) -> Self {
+        let selected = all.iter().position(|l| current.contains(&l.as_str())).unwrap_or(0);
+        let mut state = Self {
+            session_id,
+            all,
+            typed: String::new(),
+            choices: Vec::new(),
+            selected: 0,
+        };
+        state.choose();
+        state.selected = selected;
+        state
+    }
+
+    /// Labels that contain what was typed, or a new one with that name.
+    fn choose(&mut self) {
+        let typed = self.typed.to_lowercase();
+        let mut fitting: Vec<&String> =
+            self.all.iter().filter(|label| label.to_lowercase().contains(&typed)).collect();
+        fitting.sort_by_key(|label| label.to_lowercase() != typed);
+        let exists = fitting.first().is_some_and(|label| label.to_lowercase() == typed);
+        self.choices = fitting.into_iter().cloned().map(Choice::Give).collect();
+        if typed.is_empty() {
+            self.choices.push(Choice::Remove);
+        } else if !exists {
+            self.choices.push(Choice::Create(self.typed.clone()));
+        }
+        self.selected = 0;
+    }
+
+    pub(super) fn type_char(&mut self, c: char) {
+        // Cards end a label at a space.
+        let c = if c == ' ' { '-' } else { c };
+        if board::is_label_char(c) && self.typed.chars().count() < MAX_LABEL {
+            self.typed.push(c);
+            self.choose();
+        }
+    }
+
+    pub(super) fn erase(&mut self) {
+        if self.typed.pop().is_some() {
+            self.choose();
+        }
+    }
+
+    pub(super) fn step(&mut self, step: isize) {
+        let last = self.choices.len().saturating_sub(1);
+        self.selected = self.selected.saturating_add_signed(step).min(last);
+    }
+
+    pub(super) fn title(&self) -> String {
+        if self.typed.is_empty() {
+            " Label (type for a new one) ".to_string()
+        } else {
+            format!(" Label: {} ", self.typed)
+        }
+    }
+
+    pub(super) fn options(&self) -> Vec<String> {
+        let text = |choice: &Choice| match choice {
+            Choice::Give(label) => label.clone(),
+            Choice::Create(label) => format!("+ create #{label}"),
+            Choice::Remove => "none".to_string(),
+        };
+        self.choices.iter().map(text).collect()
+    }
 }
 
 fn given_path(claude_home: &Path) -> PathBuf {
@@ -125,18 +203,9 @@ impl App {
         if !board::is_id(&session_id) {
             return self.set_status("This session has no ID yet, try again later".to_string());
         }
-        if self.labels.known.is_empty() {
-            return self.set_status("No labels yet, name some in board.labels in config.json".into());
-        }
-        let mut options: Vec<String> = self.labels.known.keys().cloned().collect();
-        options.push(NO_LABEL.to_string());
-        let labels = self.labels.of(&session_id);
-        let selected = options.iter().position(|o| labels.contains(&o.as_str())).unwrap_or(0);
-        self.label_state = Some(LabelState {
-            session_id,
-            options,
-            selected,
-        });
+        let all = self.labels.names().into_iter().map(str::to_string).collect();
+        let state = LabelState::new(session_id.clone(), all, &self.labels.of(&session_id));
+        self.label_state = Some(state);
         self.mode = Mode::LabelSelect;
     }
 
@@ -155,9 +224,9 @@ impl App {
         };
         self.mode = Mode::Browsing;
         let id = state.session_id;
-        // The last one takes the label away, also one that the card brings.
-        let label = match state.options.get(state.selected) {
-            Some(label) if state.selected + 1 < state.options.len() => Some(label.as_str()),
+        let label = match state.choices.get(state.selected) {
+            Some(Choice::Give(label) | Choice::Create(label)) => Some(label.as_str()),
+            // One that the card brings has to be hidden instead.
             _ if self.labels.on_cards(&id).is_empty() => None,
             _ => Some(""),
         };
@@ -205,13 +274,17 @@ mod tests {
         };
         let ctrl_l = |app: &mut App| press(app, KeyCode::Char('l'), KeyModifiers::CONTROL);
 
-        ctrl_l(&mut app);
-        assert_eq!(app.mode, Mode::Browsing, "nothing to choose from");
+        let write = |app: &mut App, text: &str| {
+            for c in text.chars() {
+                press(app, KeyCode::Char(c), KeyModifiers::NONE);
+            }
+        };
+        let options = |app: &App| app.label_state.as_ref().unwrap().options();
         app.labels.known = [("client", Color::Red), ("private", Color::Green)]
             .map(|(name, color)| (name.to_string(), color))
             .into();
         ctrl_l(&mut app);
-        assert_eq!(app.label_state.as_ref().unwrap().options, ["client", "private", NO_LABEL]);
+        assert_eq!(options(&app), ["client", "private", "none"]);
         press(&mut app, KeyCode::Down, KeyModifiers::NONE);
         app.apply_label_in(home.path());
         assert_eq!((app.mode.clone(), saved()[id].as_str()), (Mode::Browsing, "private"));
@@ -240,7 +313,7 @@ mod tests {
 
         let clear = |app: &mut App| {
             ctrl_l(app);
-            app.label_state.as_mut().unwrap().selected = 2;
+            app.label_state.as_mut().unwrap().step(9);
             app.apply_label_in(home.path());
         };
         clear(&mut app);
@@ -251,6 +324,25 @@ mod tests {
         clear(&mut app);
         assert_eq!(saved()[id], "");
         assert!(app.labels.of(id).is_empty());
+
+        // Typing narrows the choice, and makes a label if there is none.
+        ctrl_l(&mut app);
+        write(&mut app, "CLIENT");
+        assert_eq!(options(&app), ["client"], "no second one in capitals");
+        for _ in 0..3 {
+            press(&mut app, KeyCode::Backspace, KeyModifiers::NONE);
+        }
+        assert_eq!(options(&app), ["client", "+ create #CLI"]);
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        ctrl_l(&mut app);
+        write(&mut app, "side job:q");
+        assert_eq!(options(&app), ["+ create #side-jobq"]);
+        app.apply_label_in(home.path());
+        assert_eq!((saved()[id].as_str(), app.labels.of(id)), ("side-jobq", vec!["side-jobq"]));
+        ctrl_l(&mut app);
+        assert_eq!(options(&app), ["client", "private", "side-jobq", "none"]);
+        assert_eq!(app.label_state.as_ref().unwrap().selected, 2);
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
 
         // Labels that cannot be read are not overwritten.
         fs::write(given_path(home.path()), "{ \"a\": ").unwrap();

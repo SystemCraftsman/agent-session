@@ -3,7 +3,7 @@ use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-use super::{Action, App, ContentSearchState, Mode, TreeRow};
+use super::{Action, App, ContentSearchState, Mode, NewProfileState, TreeRow};
 
 /// Resolve the display index of the currently selected session, if any.
 ///
@@ -402,7 +402,9 @@ fn handle_conversation(app: &mut App, key: KeyEvent) -> Action {
             if let Some(conv) = &app.conversation {
                 let session = conv.session.clone();
                 if session.agent == crate::session::Agent::Claude {
-                    app.start_fork_title(session.id, session.cwd);
+                    if !app.start_fork_profile(session.clone(), session.agent, true) {
+                        app.start_fork_title(session.id, session.cwd, None);
+                    }
                 } else {
                     app.start_fork_session(session);
                 }
@@ -613,111 +615,10 @@ fn handle_fork_select(app: &mut App, key: KeyEvent) -> Action {
             };
             app.mode = Mode::Browsing;
             let target = state.options[state.selected];
-            let session = state.session;
-            // Only Claude uses its CLI's native fork. Codex gets a new rollout
-            // ID through reconstruction.
-            if target == session.agent && session.agent == crate::session::Agent::Claude {
-                let profile = app.session_profiles.get(&session.id).map(String::as_str);
-                let launcher = match crate::router::claude_launcher(profile) {
-                    Ok(launcher) => launcher,
-                    Err(error) => {
-                        app.set_status(error);
-                        return Action::Continue;
-                    }
-                };
-                let mut cmd = claude_fork_command(&session, &launcher);
-                let title = fork_title(&session);
-                if crate::router::claude_remote_control(app.effective_session_profile(&session)) {
-                    cmd.push_str(&crate::session::remote_control_arg(title.as_deref()));
-                }
-                let fork = crate::session::Session {
-                    custom_title: title.or_else(|| session.custom_title.clone()),
-                    ..session.clone()
-                };
-                Action::ForkSession {
-                    cmd,
-                    title: Some(app.session_terminal_title(&fork)),
-                }
-            } else {
-                // Reconstruct a native session for the target agent.
-                let codex_profile = if session.agent == crate::session::Agent::Codex
-                    && target == crate::session::Agent::Codex
-                {
-                    app.effective_session_profile(&session).map(str::to_string)
-                } else {
-                    None
-                };
-                // Record a Codex copy with the provider of the profile it will
-                // be resumed with, so Codex accepts it on resume.
-                let codex_binding = if target == crate::session::Agent::Codex {
-                    codex_profile
-                        .as_deref()
-                        .or_else(|| app.default_profile_for_agent(target))
-                        .and_then(|p| app.codex_profile_target(p))
-                        .cloned()
-                } else {
-                    None
-                };
-                match crate::convert::clone_to_other_agent_with(
-                    &session,
-                    target,
-                    codex_binding.as_ref(),
-                ) {
-                    Ok(result) => {
-                        let mut cmd = result.resume_command;
-                        let codex_home = crate::codex::get_codex_home();
-                        let known_profiles = if codex_profile.is_some() {
-                            crate::router::codex_config_profiles(&codex_home)
-                        } else {
-                            Vec::new()
-                        };
-                        let profile = codex_profile
-                            .as_deref()
-                            .filter(|profile| known_profiles.iter().any(|known| known == *profile));
-                        let mut warning = if codex_profile.is_some() && profile.is_none() {
-                            Some(
-                                "Codex fork profile is no longer configured; using the default"
-                                    .to_string(),
-                            )
-                        } else {
-                            None
-                        };
-                        if let Some(profile) = profile {
-                            if let Err(error) = crate::router::save_codex_session_profile(
-                                &codex_home,
-                                &result.new_id,
-                                profile,
-                                &known_profiles,
-                            ) {
-                                warning = Some(format!(
-                                    "Codex fork created, but its profile tag was not saved: {error}"
-                                ));
-                            }
-                            let cwd = session.cwd.replace('\'', "'\\''");
-                            let quoted_profile = profile.replace('\'', "'\\''");
-                            cmd = format!(
-                                "cd '{cwd}' && codex --profile '{quoted_profile}' -c 'tui.terminal_title=[]' resume {}",
-                                result.new_id
-                            );
-                        }
-                        let tab_title = crate::session::format_title_label(
-                            target,
-                            &result.title,
-                            profile.or_else(|| app.default_profile_for_agent(target)),
-                        );
-                        app.set_status(format!("Forking into new session {}", result.new_id));
-                        Action::CloneSession {
-                            cmd,
-                            title: Some(tab_title),
-                            warning,
-                        }
-                    }
-                    Err(e) => {
-                        app.set_status(format!("Fork failed: {e}"));
-                        Action::Continue
-                    }
-                }
+            if app.start_fork_profile(state.session.clone(), target, false) {
+                return Action::Continue;
             }
+            fork_action(app, state.session, target, None)
         }
         KeyCode::Down | KeyCode::Char('j') => {
             if let Some(state) = &mut app.fork_state {
@@ -734,6 +635,110 @@ fn handle_fork_select(app: &mut App, key: KeyEvent) -> Action {
             Action::Continue
         }
         _ => Action::Continue,
+    }
+}
+
+/// Fork a session into `target`, to run under `profile` or else the default.
+fn fork_action(
+    app: &mut App,
+    session: crate::session::Session,
+    target: crate::session::Agent,
+    profile: Option<String>,
+) -> Action {
+    use crate::session::Agent;
+
+    let profile = profile.as_deref();
+    let tagged = app.session_profiles.get(&session.id).map(String::as_str);
+    let launcher = match crate::router::claude_launcher(match (target, session.agent) {
+        (Agent::Claude, Agent::Claude) => profile.or(tagged),
+        (Agent::Claude, Agent::Codex) => profile,
+        (Agent::Codex, _) => None,
+    }) {
+        Ok(launcher) => launcher,
+        Err(error) if target == Agent::Claude => {
+            app.set_status(error);
+            return Action::Continue;
+        }
+        Err(_) => String::new(),
+    };
+    // Only Claude uses its CLI's native fork. Codex gets a new rollout
+    // ID through reconstruction.
+    if target == Agent::Claude && session.agent == Agent::Claude {
+        let mut cmd = claude_fork_command(&session, &launcher);
+        let title = fork_title(&session);
+        let effective = profile.or_else(|| app.effective_session_profile(&session));
+        if crate::router::claude_remote_control(effective) {
+            cmd.push_str(&crate::session::remote_control_arg(title.as_deref()));
+        }
+        let fork = crate::session::Session {
+            custom_title: title.or_else(|| session.custom_title.clone()),
+            ..session.clone()
+        };
+        return Action::ForkSession {
+            cmd,
+            title: Some(fork.title_label_with_profile(effective)),
+            profile: profile.or(tagged).map(str::to_string),
+        };
+    }
+    // Reconstruct a native session for the target agent. Record a Codex copy
+    // with the provider of the profile it will be resumed with, so Codex
+    // accepts it on resume.
+    let codex_binding = profile
+        .or_else(|| app.default_profile_for_agent(target))
+        .filter(|_| target == Agent::Codex)
+        .and_then(|p| app.codex_profile_target(p))
+        .cloned();
+    let result = match crate::convert::clone_to_other_agent_with(
+        &session,
+        target,
+        codex_binding.as_ref(),
+    ) {
+        Ok(result) => result,
+        Err(e) => {
+            app.set_status(format!("Fork failed: {e}"));
+            return Action::Continue;
+        }
+    };
+    let mut cmd = result.resume_command;
+    let mut warning = None;
+    if let Some(profile) = profile {
+        let id = &result.new_id;
+        let saved = match target {
+            Agent::Claude => {
+                crate::router::save_session_profile(&crate::discovery::get_claude_home(), id, profile)
+            }
+            Agent::Codex => {
+                let home = crate::codex::get_codex_home();
+                let known = crate::router::codex_config_profiles(&home);
+                crate::router::save_codex_session_profile(&home, id, profile, &known)
+            }
+        };
+        if let Err(error) = saved {
+            warning = Some(format!("Fork created, but its profile was not saved: {error}"));
+        }
+        let copy = crate::session::Session {
+            id: id.clone(),
+            agent: target,
+            custom_title: Some(result.title.clone()),
+            source_path: None,
+            ..session
+        };
+        cmd = copy.resume_command_with_profiles(&launcher, Some(profile));
+        if target == Agent::Claude && crate::router::claude_remote_control(Some(profile)) {
+            cmd.push_str(&crate::session::remote_control_arg(Some(&result.title)));
+        }
+    }
+    let title = crate::session::format_title_label(
+        target,
+        &result.title,
+        profile.or_else(|| app.default_profile_for_agent(target)),
+    );
+    app.set_status(format!("Forking into new session {}", result.new_id));
+    Action::CloneSession {
+        id: result.new_id,
+        cmd,
+        title: Some(title),
+        warning,
     }
 }
 
@@ -777,11 +782,15 @@ fn handle_new_agent_select(app: &mut App, key: KeyEvent) -> Action {
 fn handle_new_profile_select(app: &mut App, key: KeyEvent) -> Action {
     match key.code {
         KeyCode::Esc | KeyCode::Char('q') => {
-            let cwd = app.new_profile_state.take().map(|state| state.cwd);
-            if let Some(cwd) = cwd {
-                app.start_new_session(cwd);
-            } else {
-                app.mode = Mode::Browsing;
+            match app.new_profile_state.take() {
+                Some(NewProfileState { fork: Some(fork), .. }) if fork.ask_title => {
+                    app.mode = Mode::Conversation;
+                }
+                Some(NewProfileState { fork: Some(fork), .. }) => {
+                    app.start_fork_session(fork.session);
+                }
+                Some(state) => app.start_new_session(state.cwd),
+                None => app.mode = Mode::Browsing,
             }
             Action::Continue
         }
@@ -791,6 +800,14 @@ fn handle_new_profile_select(app: &mut App, key: KeyEvent) -> Action {
                 return Action::Continue;
             };
             let profile = state.options[state.selected].clone();
+            if let Some(fork) = state.fork {
+                app.mode = Mode::Browsing;
+                if fork.ask_title {
+                    app.start_fork_title(fork.session.id, fork.session.cwd, Some(profile));
+                    return Action::Continue;
+                }
+                return fork_action(app, fork.session, state.agent, Some(profile));
+            }
             match state.agent {
                 crate::session::Agent::Claude => {
                     app.start_new_session_title(state.cwd, profile);
@@ -865,19 +882,17 @@ fn handle_profile_select(app: &mut App, key: KeyEvent) -> Action {
 
 /// Handle keys while the label picker is open.
 fn handle_label_select(app: &mut App, key: KeyEvent) -> Action {
+    let Some(state) = &mut app.label_state else {
+        app.close_label();
+        return Action::Continue;
+    };
     match key.code {
-        KeyCode::Esc | KeyCode::Char('q') => app.close_label(),
+        KeyCode::Esc => app.close_label(),
         KeyCode::Enter => app.apply_label(),
-        KeyCode::Down | KeyCode::Char('j') => {
-            if let Some(state) = &mut app.label_state {
-                state.selected = (state.selected + 1).min(state.options.len() - 1);
-            }
-        }
-        KeyCode::Up | KeyCode::Char('k') => {
-            if let Some(state) = &mut app.label_state {
-                state.selected = state.selected.saturating_sub(1);
-            }
-        }
+        KeyCode::Down => state.step(1),
+        KeyCode::Up => state.step(-1),
+        KeyCode::Backspace => state.erase(),
+        KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => state.type_char(c),
         _ => {}
     }
     Action::Continue

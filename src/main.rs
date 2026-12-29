@@ -12,6 +12,8 @@ mod theme;
 mod titles;
 mod tui;
 
+use std::io::Write;
+
 use clap::Parser;
 
 use discovery::{apply_filters, discover_sessions, get_claude_home};
@@ -44,6 +46,18 @@ struct Cli {
     /// Start in flat list view (default: grouped by project)
     #[arg(long = "flat")]
     flat: bool,
+
+    #[command(subcommand)]
+    command: Option<Action>,
+}
+
+/// Commands for agents and scripts. They answer in JSON.
+#[derive(clap::Subcommand, Debug)]
+enum Action {
+    /// List sessions with their profile, labels and status
+    Sessions(tui::commands::Selection),
+    /// Open closed Claude sessions in the background
+    Open(tui::commands::Selection),
 }
 
 /// Parse a human-friendly duration string into a chrono::Duration.
@@ -91,6 +105,24 @@ fn main() {
     sessions.extend(codex::discover_codex_sessions(&codex_home));
     // Merge both agents into a single newest-first list.
     sessions.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
+
+    if let Some(action) = &cli.command {
+        let answer = match action {
+            Action::Sessions(selection) => tui::commands::list(sessions, selection),
+            Action::Open(selection) => tui::commands::open(sessions, selection),
+        };
+        match answer {
+            // Whoever reads this may stop early, as `head` does.
+            Ok(answer) => {
+                let _ = writeln!(std::io::stdout(), "{answer:#}");
+            }
+            Err(error) => {
+                eprintln!("{error}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
 
     // Apply --since filter
     let since_duration = cli.since.map(|s| {

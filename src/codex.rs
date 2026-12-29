@@ -74,7 +74,9 @@ pub fn find_codex_session(codex_home: &Path, id: &str) -> Option<Session> {
                 .is_some_and(|name| name.to_string_lossy().contains(id))
         })
         .find_map(|path| parse_rollout_file(&path))
-        .map(|(session, _)| session)
+        .map(|(session, forked_from)| {
+            with_title(codex_home, &load_codex_titles(codex_home), session, forked_from)
+        })
 }
 
 /// Model provider a Codex rollout was recorded with. Codex binds a thread to
@@ -288,36 +290,43 @@ fn discover_codex_in(codex_home: &Path, subdir: &str) -> Vec<Session> {
         .filter_map(|path| parse_rollout_file(path))
         .collect();
 
-    // Apply rollout-specific titles first, with legacy ID entries as fallback.
     let titles = load_codex_titles(codex_home);
     let mut sessions: Vec<Session> = rollouts
         .into_iter()
-        .map(|(mut session, forked_from)| {
-            let saved = session
-                .source_path
-                .as_deref()
-                .and_then(|path| codex_title_key(codex_home, Path::new(path)))
-                .and_then(|key| titles.get(&key))
-                .or_else(|| titles.get(&session.id));
-            session.custom_title = saved
-                .filter(|title| !title.is_empty())
-                .cloned()
-                .or_else(|| {
-                    forked_from.map(|_| {
-                        let base = session.first_message.trim();
-                        if base.is_empty() {
-                            "Codex session (fork)".to_string()
-                        } else {
-                            format!("{base} (fork)")
-                        }
-                    })
-                });
-            session
-        })
+        .map(|(session, forked_from)| with_title(codex_home, &titles, session, forked_from))
         .collect();
 
     sessions.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
     sessions
+}
+
+/// Apply rollout-specific titles first, with legacy ID entries as fallback.
+fn with_title(
+    codex_home: &Path,
+    titles: &HashMap<String, String>,
+    mut session: Session,
+    forked_from: Option<String>,
+) -> Session {
+    let saved = session
+        .source_path
+        .as_deref()
+        .and_then(|path| codex_title_key(codex_home, Path::new(path)))
+        .and_then(|key| titles.get(&key))
+        .or_else(|| titles.get(&session.id));
+    session.custom_title = saved
+        .filter(|title| !title.is_empty())
+        .cloned()
+        .or_else(|| {
+            forked_from.map(|_| {
+                let base = session.first_message.trim();
+                if base.is_empty() {
+                    "Codex session (fork)".to_string()
+                } else {
+                    format!("{base} (fork)")
+                }
+            })
+        });
+    session
 }
 
 /// Path to the title sidecar for Codex sessions.
@@ -388,6 +397,56 @@ fn write_codex_titles(codex_home: &Path, titles: &HashMap<String, String>) -> Re
         .map_err(|e| format!("failed to write titles file: {e}"))
 }
 
+/// Give a session the same name in Codex itself, which does not know our
+/// titles. `codex` is the program to ask.
+#[allow(dead_code)]
+pub fn name_in_codex(codex: &str, codex_home: &Path, id: &str, name: &str) -> Result<(), String> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let mut server = Command::new(codex)
+        .arg("app-server")
+        .env("CODEX_HOME", codex_home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("failed to run codex: {e}"))?;
+    let client = serde_json::json!({"name": "agent-session", "version": env!("CARGO_PKG_VERSION")});
+    let requests = [
+        serde_json::json!({"id": 0, "method": "initialize", "params": {"clientInfo": client}}),
+        serde_json::json!({"method": "initialized"}),
+        serde_json::json!({"id": 1, "method": "thread/name/set",
+            "params": {"threadId": id, "name": name}}),
+    ];
+    let requests: String = requests.iter().map(|request| format!("{request}\n")).collect();
+    let mut input = server.stdin.take();
+    if let Some(input) = &mut input {
+        // If this fails, so does reading the answer.
+        let _ = input.write_all(requests.as_bytes());
+    }
+    let (sender, answer) = std::sync::mpsc::channel();
+    if let Some(output) = server.stdout.take() {
+        std::thread::spawn(move || {
+            let answer = BufReader::new(output)
+                .lines()
+                .map_while(Result::ok)
+                .filter_map(|line| serde_json::from_str::<Value>(&line).ok())
+                .find(|message| message["id"] == 1);
+            let _ = sender.send(answer);
+        });
+    }
+    let answer = answer.recv_timeout(std::time::Duration::from_secs(5));
+    drop(input);
+    let _ = server.kill();
+    let _ = server.wait();
+    match answer {
+        Ok(Some(answer)) if answer.get("result").is_some() => Ok(()),
+        Ok(Some(answer)) => Err(format!("Codex refused the name: {}", answer["error"]["message"])),
+        _ => Err("Codex did not answer".to_string()),
+    }
+}
+
 /// Move a Codex rollout file into `<codex_home>/sessions-archive/…`, preserving
 /// its date-based subpath so it drops out of discovery without being destroyed.
 pub fn archive_codex_session(codex_home: &Path, source_path: &str) -> Result<(), String> {
@@ -404,7 +463,7 @@ pub fn archive_codex_session(codex_home: &Path, source_path: &str) -> Result<(),
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("failed to create archive dir: {e}"))?;
     }
-    fs::rename(&src, &dst).map_err(|e| format!("failed to archive session: {e}"))
+    crate::discovery::move_record(&src, &dst)
 }
 
 /// Move an archived Codex rollout back into `<codex_home>/sessions/…`, reversing
@@ -421,7 +480,7 @@ pub fn restore_codex_session(codex_home: &Path, source_path: &str) -> Result<(),
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("failed to create sessions dir: {e}"))?;
     }
-    fs::rename(&src, &dst).map_err(|e| format!("failed to restore session: {e}"))
+    crate::discovery::move_record(&src, &dst)
 }
 
 /// Rewrite the working directory recorded in a Codex rollout so it regroups under

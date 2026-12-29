@@ -68,11 +68,20 @@ The board can keep a Claude chat below its columns, for instance with an agent t
 
 With a chat or `paths` configured, cards carry a badge with the profile of their session, and the board is set to one profile. Its cards stand out at the top of each column, those of other profiles are dimmed below them. `Ctrl-p` switches the profile from cards and chat alike, and with it the highlighted cards, the last messages, and the chat. Cards whose profile is not known have no badge and are never dimmed.
 
-Labels tell what a session is about, whichever profile runs it, and stay when you move work to another account. Name them with their colors in `labels`, then give one to a session with `Ctrl-l` in the list. It shows in the list and on the card of the session. Cards can also bring labels of their own, which the list shows too. A label given in the list counts more than those on the card and is saved in `~/.claude/agent-session-labels.json`. The board file itself is never changed.
+Labels tell what a session is about, whichever profile runs it, and stay when you move work to another account. Give one to a session with `Ctrl-l` in the list: choose from the labels there are, or type the name of a new one. Name labels in `labels` to set their colors, others are yellow. It shows in the list and on the card of the session. Cards can also bring labels of their own, which the list shows too. A label given in the list counts more than those on the card and is saved in `~/.claude/agent-session-labels.json`. The board file itself is never changed.
 
 A column that has more cards than fit says at its bottom how many, with their labels.
 
 On the board, hold Ctrl and press `l`, then `p`, to move all work of a label to another profile, for instance when an account reaches its limit. Choose the label and the profile, and confirm. Sessions that are open but idle are closed and continue under the new profile when you open them again. Sessions that are busy or open in another terminal stay as they are, and so do Codex sessions. Repeat it later for those, or change a single session with `Ctrl-p` in the list. The history of a moved session goes to the new account.
+
+An agent such as that chat can use two commands. Both answer in JSON:
+
+```bash
+agent-session sessions --label client
+agent-session open --label client
+```
+
+The first lists sessions with title, profile, labels, and status, and tells the agent which profile it runs under itself. The second opens those that are closed in the background, so that the agent can message them. Both also take `--profile` and session IDs. Called from a Claude session, `open` stays within the profile of that session. Codex sessions are only listed.
 
 Point to the file in `~/.config/agent-session/config.json`:
 
@@ -94,9 +103,9 @@ Only `path` is required. `paths` lets a profile keep its cards in another file, 
 
 ### Cross-Agent Transfer And Fork
 
-This is what sets Agent Session apart from a single-agent history viewer. From the fork picker you can clone any session into either agent. The conversation is reconstructed into a real, native session file that the target's own CLI can resume directly.
+This is what sets Agent Session apart from a single-agent history viewer. From the fork picker you can clone any session into either agent, then choose the profile it runs under. The conversation is reconstructed into a real, native session file that the target's own CLI can resume directly.
 
-Titles travel with the clone: a same-agent copy is labeled `(fork)` and a cross-agent copy is labeled `(reconstruct)`.
+Titles travel with the clone: a same-agent copy is labeled `(fork)` and a cross-agent copy is labeled `(reconstruct)`. Codex gets them too, also when you rename one of its sessions, so its own lists show the same names.
 
 ### Session Management
 
@@ -175,7 +184,7 @@ Action shortcuts use a `Ctrl` prefix so that plain typing always goes to the sea
 | `Tab`               | Toggle flat / grouped-by-project view          |
 | `Ctrl-t`            | Rename the selected session (custom title)     |
 | `Ctrl-n`            | Start a new session; choose agent and profile  |
-| `Ctrl-a`            | Archive the selected session                   |
+| `Ctrl-a`            | Archive the selected session, closing it first |
 | `Ctrl-v`            | Move the session to another project            |
 | `Ctrl-f`            | Fork or transfer the session to another agent  |
 | `Ctrl-l`            | Give the selected session a label              |
