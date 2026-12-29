@@ -266,7 +266,7 @@ pub fn render(frame: &mut Frame, app: &mut App) {
         render_profile_picker(frame, app, area);
     }
     if let Some(state) = app.label_state.as_ref().filter(|_| app.mode == Mode::LabelSelect) {
-        super::board::render_picker(frame, " Label ", &state.options, state.selected);
+        super::board::render_picker(frame, &state.title(), &state.options(), state.selected);
     }
 }
 
@@ -839,7 +839,10 @@ fn render_new_profile_picker(frame: &mut Frame, app: &App, area: Rect) {
         .collect();
     let block = Block::default()
         .borders(Borders::ALL)
-        .title(format!(" New {} profile ", state.agent.label()))
+        .title(match state.fork {
+            Some(_) => format!(" Fork to {} profile ", state.agent.label()),
+            None => format!(" New {} profile ", state.agent.label()),
+        })
         .border_style(Style::default().fg(app.theme.cursor_color))
         .title_style(Style::default().fg(app.theme.cursor_color).bold());
     frame.render_widget(Paragraph::new(Text::from(lines)).block(block), popup_area);
@@ -1616,7 +1619,10 @@ fn render_status_bar(frame: &mut Frame, app: &App, area: Rect) {
             let key_style = Style::default().fg(Color::White).bold();
             Line::from(vec![
                 Span::styled(
-                    " New session profile: ",
+                    match &app.new_profile_state {
+                        Some(state) if state.fork.is_some() => " Fork with which profile: ",
+                        _ => " New session profile: ",
+                    },
                     Style::default().fg(app.theme.cursor_color).bold(),
                 ),
                 Span::styled("↑↓", key_style),
@@ -1647,11 +1653,16 @@ fn render_status_bar(frame: &mut Frame, app: &App, area: Rect) {
             ])
         }
         Mode::ConfirmArchive | Mode::Browsing => {
-            if app.archive_confirm.is_some() {
+            if let Some(idx) = app.archive_confirm {
+                let session = app.display_entries.get(idx).map(|e| app.display_session(e));
+                let running = session.is_some_and(|s| app.is_running(s));
                 let warn_style = Style::default().fg(Color::Yellow).bold();
                 let key_style = Style::default().fg(Color::White).bold();
                 Line::from(vec![
-                    Span::styled(" Archive this session? ", warn_style),
+                    Span::styled(
+                        if running { " Close and archive this session? " } else { " Archive this session? " },
+                        warn_style,
+                    ),
                     Span::styled("y", key_style),
                     Span::styled(" yes  ", dim),
                     Span::styled("any other key", key_style),
@@ -1758,7 +1769,7 @@ fn render_status_bar(frame: &mut Frame, app: &App, area: Rect) {
                         Span::styled("^p ", dim),
                         Span::styled("profile", dim),
                         Span::raw("  "),
-                        Span::styled(if app.labels.known.is_empty() { "" } else { "^l label  " }, dim),
+                        Span::styled("^l label  ", dim),
                         Span::styled(if app.board_configured { "^b board  " } else { "" }, dim),
                         Span::styled("^w ", dim),
                         Span::styled("close", dim),

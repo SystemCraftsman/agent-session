@@ -13,6 +13,8 @@ mod theme;
 mod titles;
 mod tui;
 
+use std::io::Write;
+
 use clap::Parser;
 
 use discovery::{apply_filters, discover_sessions, get_claude_home};
@@ -50,8 +52,13 @@ struct Cli {
     command: Option<Action>,
 }
 
+/// Commands for agents and scripts. They answer in JSON.
 #[derive(clap::Subcommand, Debug)]
 enum Action {
+    /// List sessions with their profile, labels and status
+    Sessions(tui::commands::Selection),
+    /// Open closed Claude sessions in the background
+    Open(tui::commands::Selection),
     /// Codex sessions that run in the background
     #[command(subcommand)]
     Codex(CodexAction),
@@ -107,7 +114,7 @@ fn parse_duration(s: &str) -> Result<chrono::Duration, String> {
     }
 }
 
-fn act(Action::Codex(action): Action) -> Result<(), String> {
+fn act(action: CodexAction) -> Result<(), String> {
     let home = codex::get_codex_home();
     match action {
         CodexAction::Launch { arguments } => return Err(codex_server::launch(&home, &arguments)),
@@ -140,7 +147,7 @@ fn act(Action::Codex(action): Action) -> Result<(), String> {
 
 fn main() {
     let cli = Cli::parse();
-    if let Some(action) = cli.command {
+    if let Some(Action::Codex(action)) = cli.command {
         if let Err(error) = act(action) {
             eprintln!("{error}");
             std::process::exit(1);
@@ -166,6 +173,26 @@ fn main() {
     sessions.extend(codex::discover_codex_sessions(&codex_home));
     // Merge both agents into a single newest-first list.
     sessions.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
+
+    if let Some(action) = &cli.command {
+        let answer = match action {
+            Action::Sessions(selection) => tui::commands::list(sessions, selection),
+            Action::Open(selection) => tui::commands::open(sessions, selection),
+            // Done above, without looking for sessions.
+            Action::Codex(_) => return,
+        };
+        match answer {
+            // Whoever reads this may stop early, as `head` does.
+            Ok(answer) => {
+                let _ = writeln!(std::io::stdout(), "{answer:#}");
+            }
+            Err(error) => {
+                eprintln!("{error}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
 
     // Apply --since filter
     let since_duration = cli.since.map(|s| {

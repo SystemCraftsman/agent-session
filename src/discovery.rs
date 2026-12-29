@@ -12,6 +12,14 @@ use crate::session::{
     MessageRole, Session, SessionFileEntry,
 };
 
+/// Move a conversation, but never over another record of the same session.
+pub fn move_record(from: &Path, to: &Path) -> Result<(), String> {
+    if to.exists() {
+        return Err("another record of this session is already there".to_string());
+    }
+    fs::rename(from, to).map_err(|e| format!("failed to move session: {e}"))
+}
+
 /// Return the Claude home directory.
 ///
 /// Checks the `CLAUDE_HOME` env var first, then falls back to `~/.claude`.

@@ -182,13 +182,16 @@ pub(super) fn card_labels(source: &str) -> Vec<(String, Vec<String>)> {
         .collect()
 }
 
+pub(super) fn is_label_char(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '-' | '_')
+}
+
 /// `#one #two`. Nothing else may stand between the ID and the colon.
 fn parse_labels(text: &str) -> Option<Vec<String>> {
-    let valid = |c: char| c.is_alphanumeric() || matches!(c, '-' | '_');
     text.split_whitespace()
         .map(|word| {
             let label = word.strip_prefix('#')?;
-            (!label.is_empty() && label.chars().all(valid)).then(|| label.to_string())
+            (!label.is_empty() && label.chars().all(is_label_char)).then(|| label.to_string())
         })
         .collect()
 }

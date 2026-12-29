@@ -10,7 +10,8 @@ use agent_session::discovery::discover_sessions;
 use agent_session::session::Agent;
 use agent_session::theme::Theme;
 use agent_session::tui::{
-    input::handle_input, Action, App, ForkState, Mode, NewProfileState, TitleEditContext, TreeRow,
+    input::handle_input, Action, App, ForkState, Mode, NewProfileState, PendingFork,
+    TitleEditContext, TreeRow,
 };
 
 fn fixture_dir() -> PathBuf {
@@ -185,6 +186,7 @@ fn new_codex_session_launches_with_selected_profile() {
         agent: Agent::Codex,
         options: vec!["work".to_string(), "personal".to_string()],
         selected: 1,
+        fork: None,
     });
     app.mode = Mode::NewSelectProfile;
 
@@ -216,6 +218,7 @@ fn new_profile_escape_returns_to_agent_picker() {
         agent: Agent::Claude,
         options: vec!["work".to_string(), "personal".to_string()],
         selected: 0,
+        fork: None,
     });
     app.mode = Mode::NewSelectProfile;
 
@@ -234,12 +237,14 @@ fn codex_fork_uses_clone_path_not_native_fork() {
     let mut source = source;
     source.source_path = None;
     let mut app = make_app(false);
-    app.fork_state = Some(ForkState {
-        session: source.clone(),
-        options: vec![Agent::Codex],
+    app.new_profile_state = Some(NewProfileState {
+        cwd: source.cwd.clone(),
+        agent: Agent::Codex,
+        options: vec!["work".to_string()],
         selected: 0,
+        fork: Some(PendingFork { session: source, ask_title: false }),
     });
-    app.mode = Mode::ForkSelectAgent;
+    app.mode = Mode::NewSelectProfile;
 
     assert!(matches!(
         handle_input(&mut app, key(KeyCode::Enter)),
@@ -849,13 +854,58 @@ fn native_fork_of_a_named_session_is_named_after_it() {
         });
         app.mode = Mode::ForkSelectAgent;
         match handle_input(&mut app, key(KeyCode::Enter)) {
-            Action::ForkSession { cmd, title } => {
+            Action::ForkSession { cmd, title, .. } => {
                 assert!(cmd.ends_with(&format!("--fork-session{option}")), "{cmd}");
                 assert!(title.unwrap().contains(tab));
             }
             _ => panic!("expected a fork"),
         }
     }
+}
+
+#[test]
+#[serial]
+fn forks_ask_for_a_profile() {
+    let _config = ProfileConfigGuard::new(
+        r#"{"claude":{"profiles":{"home":"run_home","office":"run_office"},"remote_control":["home"]}}"#,
+    );
+    let mut app = make_app(false);
+    let at = app.sessions.iter().position(|s| s.agent == Agent::Claude).unwrap();
+    app.sessions[at].custom_title = Some("Demo".to_string());
+    let session = app.sessions[at].clone();
+    app.start_fork_session(session.clone());
+    handle_input(&mut app, key(KeyCode::Enter));
+    assert_eq!(app.mode, Mode::NewSelectProfile);
+    assert_eq!(app.new_profile_state.as_ref().unwrap().options, ["home", "office"]);
+    handle_input(&mut app, key(KeyCode::Esc));
+    assert_eq!(app.mode, Mode::ForkSelectAgent, "back to the agents");
+    handle_input(&mut app, key(KeyCode::Enter));
+    app.new_profile_state.as_mut().unwrap().selected = 1;
+    let Action::ForkSession { cmd, title, profile } = handle_input(&mut app, key(KeyCode::Enter))
+    else {
+        panic!("expected a fork")
+    };
+    let fork = format!("run_office -r {} --fork-session -n 'Demo (fork)'", session.id);
+    assert!(cmd.ends_with(&fork), "{cmd}");
+    assert_eq!(title.as_deref(), Some("[CLAUDE] Demo (fork) [office]"));
+    assert_eq!(profile.as_deref(), Some("office"));
+
+    // From an open conversation the title is asked for as well.
+    app.enter_conversation(at);
+    handle_input(&mut app, key(KeyCode::Char('f')));
+    assert_eq!(app.mode, Mode::NewSelectProfile);
+    handle_input(&mut app, key(KeyCode::Esc));
+    assert_eq!(app.mode, Mode::Conversation);
+    handle_input(&mut app, key(KeyCode::Char('f')));
+    app.new_profile_state.as_mut().unwrap().selected = 1;
+    handle_input(&mut app, key(KeyCode::Enter));
+    assert_eq!(app.mode, Mode::TitleEdit);
+    let Action::ForkSession { cmd, profile, .. } = handle_input(&mut app, key(KeyCode::Enter))
+    else {
+        panic!("expected a fork")
+    };
+    assert!(cmd.ends_with(&fork), "{cmd}");
+    assert_eq!(profile.as_deref(), Some("office"));
 }
 
 #[test]

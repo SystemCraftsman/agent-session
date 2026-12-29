@@ -1,3 +1,4 @@
+use std::fs;
 use std::path::PathBuf;
 
 use agent_session::discovery::{apply_filters, discover_sessions};
@@ -116,4 +117,18 @@ fn claude_session_cwd_follows_launch_directory() {
     };
     assert_eq!(cwd_of(moved_id), launch_str);
     assert_eq!(cwd_of(stayed_id), launch_str);
+}
+
+#[test]
+fn records_are_never_moved_over_each_other() {
+    let dir = tempfile::tempdir().unwrap();
+    let (from, to) = (dir.path().join("a"), dir.path().join("b"));
+    fs::write(&from, "new").unwrap();
+    fs::write(&to, "old").unwrap();
+    assert!(agent_session::discovery::move_record(&from, &to).is_err());
+    assert_eq!(fs::read_to_string(&from).unwrap(), "new");
+    assert_eq!(fs::read_to_string(&to).unwrap(), "old");
+    fs::remove_file(&to).unwrap();
+    agent_session::discovery::move_record(&from, &to).unwrap();
+    assert_eq!(fs::read_to_string(&to).unwrap(), "new");
 }

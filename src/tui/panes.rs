@@ -20,6 +20,7 @@ use crate::session::{Agent, Session};
 
 /// ID prefix of a list entry whose session has not been identified yet.
 const PENDING: &str = "pending-";
+const CLOSE_WITHIN: Duration = Duration::from_secs(5);
 const IDENTIFY_EVERY: Duration = Duration::from_millis(500);
 /// A wrapper may turn a resume into a new session. Stop looking after this.
 const IDENTIFY_RESUME_FOR: Duration = Duration::from_secs(60);
@@ -96,6 +97,10 @@ impl App {
         self.panes
             .iter()
             .position(|p| p.session.agent == session.agent && p.session.id == session.id)
+    }
+
+    pub(super) fn is_running(&self, session: &Session) -> bool {
+        self.pane_of(session).is_some() || self.live_session(session).is_some()
     }
 
     pub(super) fn show_pane(&mut self, index: usize) {
@@ -227,28 +232,26 @@ impl App {
         }
     }
 
-    /// Profile a fork inherits, given the command that makes it.
-    pub(super) fn fork_profile(&self, cmd: &str) -> Option<String> {
-        let id = cmd.split(" -r ").nth(1)?.split_whitespace().next()?;
-        self.session_profiles.get(id).cloned()
-    }
-
     /// Open a session that was just written by a transfer or a Codex fork.
-    pub(super) fn open_clone(&mut self, cmd: String, title: Option<String>) {
-        let id = cmd
-            .split_whitespace()
-            .last()
-            .unwrap_or_default()
-            .to_string();
-        let claude = crate::discovery::find_session(&get_claude_home(), &id);
+    pub(super) fn open_clone(&mut self, id: &str, cmd: String, title: Option<String>) {
+        let claude = crate::discovery::find_session(&get_claude_home(), id);
         let session = claude
-            .or_else(|| crate::codex::find_codex_session(&crate::codex::get_codex_home(), &id));
+            .or_else(|| crate::codex::find_codex_session(&crate::codex::get_codex_home(), id));
         let Some(session) = session else {
             self.set_status("The new session could not be read".to_string());
             return;
         };
         self.refresh_session_profiles();
         self.add_sessions(vec![session.clone()]);
+        // Before the chat opens, so that it shows the name from the start.
+        if let Some(name) = session.custom_title.as_deref().filter(|_| self.names_in_codex) {
+            if session.agent == Agent::Codex {
+                let home = crate::codex::get_codex_home();
+                if let Err(error) = crate::codex::name_in_codex("codex", &home, &session.id, name) {
+                    self.set_status(format!("Codex does not know the title: {error}"));
+                }
+            }
+        }
         self.open_or_report(PaneRequest {
             cmd,
             title,
@@ -539,6 +542,47 @@ impl App {
         self.set_status("Closed. The conversation is kept".to_string());
     }
 
+    /// End a session that is about to be archived, and wait until it is gone:
+    /// it would go on writing where the conversation used to be.
+    pub(super) fn close_for_archive(&mut self, session: &Session) -> Result<(), String> {
+        let pane = self.pane_of(session);
+        let live = self.live_session(session).cloned();
+        if live.as_ref().is_some_and(|l| l.status == LiveStatus::Working) {
+            return Err("still working, Ctrl-w stops it".to_string());
+        }
+        if pane.is_none() && live.as_ref().is_some_and(|l| !l.background) {
+            return Err("open in another terminal, close it there".to_string());
+        }
+        if pane.is_none() && live.is_none() {
+            return Ok(());
+        }
+        if let Some(live) = live.filter(|l| l.background) {
+            if live.is_codex() {
+                self.codex_closed.insert(session.id.clone());
+                crate::codex_server::close(&live.config_dir, &session.id, &self.codex_closed);
+                self.live.remove(&session.id);
+            } else {
+                // Claude Code writes to the conversation until it has stopped.
+                let _ = stop_command(&session.id, &live.config_dir).status();
+            }
+        }
+        if let Some(index) = pane {
+            self.remove_pane(index);
+        }
+        if session.agent == Agent::Claude {
+            let deadline = Instant::now() + CLOSE_WITHIN;
+            let dirs = crate::live::claude_config_dirs();
+            while crate::live::read_live_sessions(&dirs).contains_key(&session.id) {
+                if Instant::now() > deadline {
+                    return Err("it is still closing, try again".to_string());
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            self.live.remove(&session.id);
+        }
+        Ok(())
+    }
+
     /// Chats that would end with this program.
     fn direct_panes(&self) -> usize {
         self.panes
@@ -664,7 +708,7 @@ fn unquote(quoted: &str) -> String {
 }
 
 /// Split one of our launch commands, `cd '<dir>' && <launcher> <arguments>`.
-fn split_cd(cmd: &str) -> Option<(&str, &str)> {
+pub(super) fn split_cd(cmd: &str) -> Option<(&str, &str)> {
     let rest = cmd.strip_prefix("cd ")?;
     let end = rest.find("' && ")? + 1;
     Some((&rest[..end], &rest[end + 4..]))
@@ -747,7 +791,7 @@ fn service_dir(config_dir: &Path) -> Option<&Path> {
     (default.as_deref() != Some(config_dir)).then_some(config_dir)
 }
 
-fn short_id(id: &str) -> String {
+pub(super) fn short_id(id: &str) -> String {
     id.chars().take(8).collect()
 }
 
@@ -762,6 +806,11 @@ fn attach_command(id: &str, config_dir: &Path) -> String {
 /// Stop a background session. Runs without a shell: an interactive one would
 /// take the terminal away from us.
 fn stop_background(id: &str, config_dir: &Path) {
+    let mut stop = stop_command(id, config_dir);
+    std::thread::spawn(move || stop.status());
+}
+
+fn stop_command(id: &str, config_dir: &Path) -> std::process::Command {
     use std::process::{Command, Stdio};
     let mut stop = Command::new("claude");
     stop.args(["stop", &short_id(id)])
@@ -772,7 +821,7 @@ fn stop_background(id: &str, config_dir: &Path) {
         Some(dir) => stop.env("CLAUDE_CONFIG_DIR", dir),
         None => stop.env_remove("CLAUDE_CONFIG_DIR"),
     };
-    std::thread::spawn(move || stop.status());
+    stop
 }
 
 #[cfg(test)]
@@ -903,6 +952,28 @@ mod tests {
         assert!(known.contains("\x1b]7717;1a2b3c4d\x07"), "{known:?}");
         assert!(known.ends_with("RAN attach 1a2b3c4d\n"), "{known:?}");
         assert!(run("55555555").ends_with("RAN attach 99999999\n"));
+    }
+
+    #[test]
+    fn sessions_that_cannot_be_closed_are_not_archived() {
+        let mut app = app(vec![session("aaaaaaaa-1111", Agent::Claude, "One")]);
+        let one = app.sessions[0].clone();
+        assert_eq!(app.close_for_archive(&one), Ok(()), "not running");
+        for (status, background, reason) in [
+            (LiveStatus::Working, true, "still working"),
+            (LiveStatus::Idle, false, "another terminal"),
+        ] {
+            let live = LiveSession {
+                status,
+                since_ms: 0,
+                background,
+                config_dir: "/no/such/.claude-two".into(),
+                cwd: String::new(),
+                name: None,
+            };
+            app.live.insert(one.id.clone(), live);
+            assert!(app.close_for_archive(&one).unwrap_err().contains(reason));
+        }
     }
 
     #[test]
